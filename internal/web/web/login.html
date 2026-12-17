@@ -1,8 +1,8 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>M365 Copilot2API</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet"><script src="https://unpkg.com/lucide@latest"></script><style>
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>M365 Copilot2API</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet"><script src="https://unpkg.com/lucide@latest"></script><style>
 :root{color-scheme:light dark;--bg:#f5f5f7;--surface:rgba(255,255,255,0.72);--surface-solid:#fff;--surface-border:rgba(255,255,255,0.5);--line:rgba(0,0,0,0.08);--text:#1d1d1f;--muted:#86868b;--primary:#1d1d1f;--primary-hover:#000;--accent:#0071e3;--red:#ff3b30;--green:#34c759;--shadow:0 8px 40px rgba(0,0,0,0.08);--shadow-lg:0 24px 60px rgba(0,0,0,0.12);--radius:14px;--radius-sm:8px;--ease-out:cubic-bezier(0.23,1,0.32,1);--ease-in-out:cubic-bezier(0.77,0,0.175,1)}
 @media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--surface:rgba(44,44,46,0.8);--surface-solid:#2c2c2e;--surface-border:rgba(255,255,255,0.08);--line:rgba(255,255,255,0.1);--text:#f5f5f7;--muted:#98989d;--primary:#f5f5f7;--primary-hover:#fff;--accent:#0a84ff;--shadow:0 8px 40px rgba(0,0,0,0.3);--shadow-lg:0 24px 60px rgba(0,0,0,0.4)}}
 *{box-sizing:border-box;margin:0}
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font-family:"Inter","SF Pro Display","Noto Sans SC",-apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-size:15px;line-height:1.4706;-webkit-font-smoothing:antialiased;animation:fadeIn .5s var(--ease-out)}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font-family:"Inter","SF Pro Display","Noto Sans JP",-apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-size:15px;line-height:1.4706;-webkit-font-smoothing:antialiased;animation:fadeIn .5s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
 @keyframes slideUp{from{opacity:0;transform:translateY(12px)}}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -43,7 +43,7 @@ button.loading::after{content:"";position:absolute;inset:0;margin:auto;width:20p
 </style></head>
 <body>
 <div class="lang-row">
-  <select id="langSelect"><option value="en">English</option><option value="zh-CN">简体中文</option></select>
+  <select id="langSelect"><option value="ja">日本語</option><option value="en">English</option><option value="zh-CN">简体中文</option></select>
 </div>
 <main class="card">
   <div class="brand"><span class="logo-mark"><span></span><span></span><span></span><span></span></span>M365 Copilot2API</div>
@@ -100,27 +100,28 @@ const $=id=>document.getElementById(id);
 // i18n: shares the same `m365_locale` setting as the main console (Settings > Language),
 // so a language chosen here or there carries over.
 const L={
-  toggleVisibility:{en:'Toggle password visibility',zhCN:'切换密码可见性'},
-  loginTitle:{en:'Administrator Login',zhCN:'管理员登录'},
-  loginSubtitle:{en:'Enter the administrator password to access the dashboard',zhCN:'请输入管理员密码以访问仪表盘'},
-  loginWarning:{en:'Default password: <code>admin123</code><br>Change the administrator password immediately after your first login',zhCN:'默认密码：<code>admin123</code><br>首次登录后请立即修改管理员密码'},
-  passwordLabel:{en:'Administrator password',zhCN:'管理员密码'},
-  loginBtn:{en:'Log in',zhCN:'登录'},
-  changeTitle:{en:'Change your default password now',zhCN:'请立即修改默认密码'},
-  changeWarning:{en:'You are still using the initial password. To protect the account pool, OAuth credentials, and API keys, admin features are unavailable until you set a new password.',zhCN:'您仍在使用初始密码。为保护账号池、OAuth 凭据和 API 密钥，在设置新密码前管理功能不可用。'},
-  currentLabel:{en:'Current password',zhCN:'当前密码'},
-  nextLabel:{en:'New password (at least 6 characters)',zhCN:'新密码（至少 6 个字符）'},
-  confirmLabel:{en:'Confirm new password',zhCN:'确认新密码'},
-  changeBtn:{en:'Change password and log in again',zhCN:'修改密码并重新登录'},
-  tooManyAttempts:{en:'Too many failed login attempts. Please try again later.',zhCN:'登录失败次数过多，请稍后重试。'},
-  passwordsDontMatch:{en:'The two new passwords do not match',zhCN:'两次输入的新密码不一致'},
-  passwordTooShort:{en:'The new password must be at least 6 characters',zhCN:'新密码长度至少为 6 个字符'},
-  passwordChangedSuccess:{en:'Password changed successfully. All previous sessions have been invalidated — please log in again with the new password.',zhCN:'密码修改成功，所有之前的会话已失效，请用新密码重新登录。'}
+  toggleVisibility:{en:'Toggle password visibility',ja:'パスワードの表示を切り替え',zhCN:'切换密码可见性'},
+  loginTitle:{en:'Administrator Login',ja:'管理者ログイン',zhCN:'管理员登录'},
+  loginSubtitle:{en:'Enter the administrator password to access the dashboard',ja:'ダッシュボードにアクセスするには管理者パスワードを入力してください',zhCN:'请输入管理员密码以访问仪表盘'},
+  loginWarning:{en:'Default password: <code>admin123</code><br>Change the administrator password immediately after your first login',ja:'デフォルトパスワード：<code>admin123</code><br>初回ログイン後、直ちに管理者パスワードを変更してください',zhCN:'默认密码：<code>admin123</code><br>首次登录后请立即修改管理员密码'},
+  passwordLabel:{en:'Administrator password',ja:'管理者パスワード',zhCN:'管理员密码'},
+  loginBtn:{en:'Log in',ja:'ログイン',zhCN:'登录'},
+  changeTitle:{en:'Change your default password now',ja:'デフォルトパスワードを今すぐ変更してください',zhCN:'请立即修改默认密码'},
+  changeWarning:{en:'You are still using the initial password. To protect the account pool, OAuth credentials, and API keys, admin features are unavailable until you set a new password.',ja:'初期パスワードのままになっています。アカウントプール、OAuth認証情報、APIキーを保護するため、新しいパスワードを設定するまで管理機能は利用できません。',zhCN:'您仍在使用初始密码。为保护账号池、OAuth 凭据和 API 密钥，在设置新密码前管理功能不可用。'},
+  currentLabel:{en:'Current password',ja:'現在のパスワード',zhCN:'当前密码'},
+  nextLabel:{en:'New password (at least 6 characters)',ja:'新しいパスワード（6文字以上）',zhCN:'新密码（至少 6 个字符）'},
+  confirmLabel:{en:'Confirm new password',ja:'新しいパスワード（確認）',zhCN:'确认新密码'},
+  changeBtn:{en:'Change password and log in again',ja:'パスワードを変更して再ログイン',zhCN:'修改密码并重新登录'},
+  tooManyAttempts:{en:'Too many failed login attempts. Please try again later.',ja:'ログイン失敗が多すぎます。しばらくしてから再試行してください。',zhCN:'登录失败次数过多，请稍后重试。'},
+  passwordsDontMatch:{en:'The two new passwords do not match',ja:'入力された2つの新しいパスワードが一致しません',zhCN:'两次输入的新密码不一致'},
+  passwordTooShort:{en:'The new password must be at least 6 characters',ja:'新しいパスワードは6文字以上で入力してください',zhCN:'新密码长度至少为 6 个字符'},
+  passwordChangedSuccess:{en:'Password changed successfully. All previous sessions have been invalidated — please log in again with the new password.',ja:'パスワードを変更しました。以前のセッションはすべて無効化されました。新しいパスワードで再ログインしてください。',zhCN:'密码修改成功，所有之前的会话已失效，请用新密码重新登录。'}
 };
-let locale=localStorage.getItem('m365_locale')==='en'?'en':'zh-CN';
-function T(k){const e=L[k];return e?(locale==='en'?e.en:e.zhCN):k;}
+const savedLocale=localStorage.getItem('m365_locale');
+let locale=(savedLocale==='en'||savedLocale==='zh-CN'||savedLocale==='ja')?savedLocale:'ja';
+function T(k){const e=L[k];return e?(locale==='en'?e.en:(locale==='zh-CN'?e.zhCN:e.ja)):k;}
 function applyI18n(){
-  document.documentElement.lang=locale==='en'?'en':'zh-CN';
+  document.documentElement.lang=locale;
   $('toggleBtn1').setAttribute('aria-label',T('toggleVisibility'));
   $('toggleBtn2').setAttribute('aria-label',T('toggleVisibility'));
   $('toggleBtn3').setAttribute('aria-label',T('toggleVisibility'));
@@ -139,7 +140,7 @@ function applyI18n(){
   $('langSelect').value=locale;
 }
 $('langSelect').addEventListener('change',e=>{
-  locale=e.target.value==='en'?'en':'zh-CN';
+  locale=(e.target.value==='en'||e.target.value==='zh-CN')?e.target.value:'ja';
   try{localStorage.setItem('m365_locale',locale);localStorage.setItem('m365_locale_selected','1');}catch(err){}
   applyI18n();
 });

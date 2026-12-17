@@ -277,7 +277,7 @@ const dict: Record<string, Partial<Record<Locale, string>>> = {
   "Key renamed": { "zh-CN": "密钥已重命名", "zh-TW": "金鑰已重新命名", ja: "キー名を変更しました", ko: "키 이름 변경됨", es: "Clave renombrada", fr: "Clé renommée", de: "Schlüssel umbenannt", "pt-BR": "Chave renomeada", ru: "Ключ переименован", ar: "تمت إعادة تسمية المفتاح" },
 };
 
-let current: Locale = "zh-CN";
+let current: Locale = "ja";
 
 export function setLocale(l: Locale) {
   current = l;
@@ -297,14 +297,16 @@ export function detectLocale(): Locale {
   } catch {}
   const nav = navigator.language;
   if (LOCALES.some((l) => l.id === nav)) return nav as Locale;
+  if (nav.startsWith("ja")) return "ja";
   if (nav.startsWith("zh")) return nav.includes("TW") || nav.includes("HK") ? "zh-TW" : "zh-CN";
   if (nav.startsWith("pt")) return "pt-BR";
-  return "en";
+  if (nav.startsWith("en")) return "en";
+  return "ja";
 }
 
 export function t(key: string): string {
   if (current === "en") return key;
   const entry = dict[key];
   if (!entry) return key;
-  return entry[current] ?? entry["zh-CN"] ?? key;
+  return entry[current] ?? entry["ja"] ?? key;
 }

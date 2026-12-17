@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7,13 +7,13 @@
 <link rel="icon" href="data:,">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
 <style>
 :root{color-scheme:light dark;--bg:#f6f7f9;--surface:#fff;--surface-2:#f1f3f6;--line:#e4e7ec;--text:#17191c;--muted:#69707a;--accent:#0969da;--green:#197a45;--orange:#a45400;--red:#c9352b;--shadow:0 8px 26px rgba(20,28,38,.07)}
 @media(prefers-color-scheme:dark){:root{--bg:#181a1d;--surface:#23262a;--surface-2:#2b2f34;--line:#3a3f45;--text:#f3f4f5;--muted:#a2a9b2;--accent:#58a6ff;--green:#56d38b;--orange:#ffb65c;--red:#ff756d;--shadow:0 8px 26px rgba(0,0,0,.24)}}
 *{box-sizing:border-box}
-html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:Inter,"Noto Sans SC",system-ui,sans-serif;font-size:14px;line-height:1.65;letter-spacing:0}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:Inter,"Noto Sans JP",system-ui,sans-serif;font-size:14px;line-height:1.65;letter-spacing:0}
 button{font:inherit;letter-spacing:0}
 .topbar{position:sticky;top:0;z-index:20;height:56px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--surface) 90%,transparent);backdrop-filter:blur(16px);display:flex;align-items:center;justify-content:space-between;padding:0 max(18px,calc((100vw - 1120px)/2));gap:16px}
 .top-left,.top-actions,.segmented{display:flex;align-items:center;gap:8px}
@@ -107,39 +107,40 @@ const $=id=>document.getElementById(id);
 
 // Lightweight i18n: follows the same `m365_locale` choice made in the main console
 // (Settings > Language / the login-screen language switcher). Defaults to zh-CN.
-const locale=localStorage.getItem('m365_locale')==='en'?'en':'zh-CN';
+const savedLocale=localStorage.getItem('m365_locale');
+const locale=(savedLocale==='en'||savedLocale==='zh-CN'||savedLocale==='ja')?savedLocale:'ja';
 const L={
-  back:{en:'Back',zhCN:'返回'},
-  view:{en:'View',zhCN:'视图'},
-  conversation:{en:'Conversation',zhCN:'对话'},
-  copyJson:{en:'Copy JSON',zhCN:'复制 JSON'},
-  refresh:{en:'Refresh',zhCN:'刷新'},
-  loading:{en:'Loading...',zhCN:'加载中...'},
-  conversationDetail:{en:'Conversation detail',zhCN:'对话详情'},
-  sessionMeta:{en:'Session metadata',zhCN:'会话元数据'},
-  messages:{en:'Messages',zhCN:'消息数'},
-  account:{en:'Account',zhCN:'账号'},
-  createdAt:{en:'Created',zhCN:'创建时间'},
-  updatedAt:{en:'Last updated',zhCN:'最近更新'},
-  rawJson:{en:'Raw JSON',zhCN:'原始 JSON'},
-  roleUser:{en:'User',zhCN:'用户'},
-  roleAssistant:{en:'Assistant',zhCN:'助手'},
-  roleTool:{en:'Tool result',zhCN:'工具结果'},
-  roleSystem:{en:'System',zhCN:'系统'},
-  roleDeveloper:{en:'Developer',zhCN:'开发者'},
-  roleMessage:{en:'Message',zhCN:'消息'},
-  emptyContent:{en:'(empty content)',zhCN:'空内容'},
-  image:{en:'Image',zhCN:'图片'},
-  reasoning:{en:'Reasoning',zhCN:'推理'},
-  noMessages:{en:'No messages yet',zhCN:'暂无消息'},
-  missingId:{en:'Missing conversation ID',zhCN:'缺少会话 ID'},
-  loadFailed:{en:'Failed to load',zhCN:'加载失败'},
-  unnamedConversation:{en:'Unnamed conversation',zhCN:'未命名对话'},
-  title:{en:'Conversation - M365 Copilot2API',zhCN:'对话详情 - M365 Copilot2API'}
+  back:{en:'Back',ja:'戻る',zhCN:'返回'},
+  view:{en:'View',ja:'表示',zhCN:'视图'},
+  conversation:{en:'Conversation',ja:'会話',zhCN:'对话'},
+  copyJson:{en:'Copy JSON',ja:'JSONをコピー',zhCN:'复制 JSON'},
+  refresh:{en:'Refresh',ja:'更新',zhCN:'刷新'},
+  loading:{en:'Loading...',ja:'読み込み中...',zhCN:'加载中...'},
+  conversationDetail:{en:'Conversation detail',ja:'会話の詳細',zhCN:'对话详情'},
+  sessionMeta:{en:'Session metadata',ja:'セッションメタデータ',zhCN:'会话元数据'},
+  messages:{en:'Messages',ja:'メッセージ数',zhCN:'消息数'},
+  account:{en:'Account',ja:'アカウント',zhCN:'账号'},
+  createdAt:{en:'Created',ja:'作成日時',zhCN:'创建时间'},
+  updatedAt:{en:'Last updated',ja:'最終更新',zhCN:'最近更新'},
+  rawJson:{en:'Raw JSON',ja:'生の JSON',zhCN:'原始 JSON'},
+  roleUser:{en:'User',ja:'ユーザー',zhCN:'用户'},
+  roleAssistant:{en:'Assistant',ja:'アシスタント',zhCN:'助手'},
+  roleTool:{en:'Tool result',ja:'ツール結果',zhCN:'工具结果'},
+  roleSystem:{en:'System',ja:'システム',zhCN:'系统'},
+  roleDeveloper:{en:'Developer',ja:'開発者',zhCN:'开发者'},
+  roleMessage:{en:'Message',ja:'メッセージ',zhCN:'消息'},
+  emptyContent:{en:'(empty content)',ja:'(空のコンテンツ)',zhCN:'空内容'},
+  image:{en:'Image',ja:'画像',zhCN:'图片'},
+  reasoning:{en:'Reasoning',ja:'推論',zhCN:'推理'},
+  noMessages:{en:'No messages yet',ja:'メッセージはありません',zhCN:'暂无消息'},
+  missingId:{en:'Missing conversation ID',ja:'会話 ID が指定されていません',zhCN:'缺少会话 ID'},
+  loadFailed:{en:'Failed to load',ja:'読み込みに失敗しました',zhCN:'加载失败'},
+  unnamedConversation:{en:'Unnamed conversation',ja:'無題の会話',zhCN:'未命名对话'},
+  title:{en:'Conversation - M365 Copilot2API',ja:'会話の詳細 - M365 Copilot2API',zhCN:'对话详情 - M365 Copilot2API'}
 };
-function T(k){const e=L[k];return e?(locale==='en'?e.en:e.zhCN):k;}
+function T(k){const e=L[k];return e?(locale==='en'?e.en:(locale==='zh-CN'?e.zhCN:e.ja)):k;}
 function applyI18n(){
-  document.documentElement.lang=locale==='en'?'en':'zh-CN';
+  document.documentElement.lang=locale;
   document.title=T('title');
   $('backBtn').title=T('back');$('backBtn').setAttribute('aria-label',T('back'));
   $('viewTabs').setAttribute('aria-label',T('view'));

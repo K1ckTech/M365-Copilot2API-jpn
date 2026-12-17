@@ -1,55 +1,55 @@
-# HAR 逆向报告 04：临时会话（disableMemory）与个性化记忆系统
+# HAR リバースエンジニアリングレポート 04：一時セッション（`disableMemory`）とパーソナライズ・メモリシステム
 
-> **本文档回答什么问题**：临时会话到底改变了什么——与正常会话在 WS URL/payload/REST/Cookie 四个层面的逐项对比、个性化的三层开关模型（租户/用户/会话）、CustomInstructions CRUD 全流程与 system prompt 注入机制，以及在 API 面暴露临时会话与记忆管理端点的完整方案。
+> **本ドキュメントが答える問い**：一時セッションは実際に何を変えているのか――通常セッションとの WS URL / payload / REST / Cookie 4 層での逐一比較、パーソナライズの 3 層スイッチモデル（テナント／ユーザー／セッション）、`CustomInstructions` CRUD 全フローと system prompt 注入機構、および API 層で一時セッションとメモリ管理エンドポイントを公開するための完全設計案。
 >
-> 数据源：har4.har (68MB, 2026-08-23, 临时会话场景, 7 次 Chathub 连接)、har6.har (1.1MB, 2026-08-23, 个性化设置面板全操作)；交叉对照 har1.har (2026-08-05, 正常会话)、har2/3/5。
-> 租户：<TENANT_ID>，用户 OID <USER_B_OID>（user-b@example.com），licenseType=Starter。
+> データソース：`har4.har`（68MB、2026-08-23、一時セッションシナリオ、ChatHub 接続 7 回）、`har6.har`（1.1MB、2026-08-23、パーソナライズ設定パネル全操作）。`har1.har`（2026-08-05、通常セッション）および `har2/3/5` と交差検証。
+> テナント：`<TENANT_ID>`、ユーザー OID `<USER_B_OID>`（`user-b@example.com`）、`licenseType=Starter`。
 
 ---
 
-## 1. 临时会话与正常会话逐条对比
+## 1. 一時セッションと通常セッションの逐一比較
 
-### 1.1 WS URL 参数差异 —— 唯一开关就是 `disableMemory=1`
+### 1.1 WS URL パラメータの差異――唯一のスイッチは `disableMemory=1`
 
-**证据 A（har4 entry[4]/[163]/[194]/[201]/[211]/[246]/[546]，全部 7 条 Chathub 连接）**：
+**証拠 A（`har4` entry[4]/[163]/[194]/[201]/[211]/[246]/[546]、全 7 本の ChatHub 接続）**：
 
 ```
 wss://substrate.office.com/m365Copilot/Chathub/{OID}@{TID}?
-  chatsessionid=<REQ_ID_1>            ← 每轮新连接换新 UUID
+  chatsessionid=<REQ_ID_1>            ← ターンごとの新規接続で新 UUID に更新
   &XRoutingParameterSessionKey=同上
-  &clientrequestid=同上                  ← 三者恒相等
-  &X-SessionId=<SESSION_ID_B>   ← 浏览器会话级，7 连接不变
-  &ConversationId=<CONVERSATION_ID_B> ← 临时会话全程复用同一个
-  &disableMemory=1                       ← ★ 正常会话完全没有此参数
-  &access_token=<REDACTED_TOKEN>       ← Bearer JWT 直接放 URL query（aud=sydney）
-  &variants=EnableMcpServerWidgets,...(68 项)
-  &source="officeweb"                    ← 带字面双引号
+  &clientrequestid=同上                ← 3 者は常に一致
+  &X-SessionId=<SESSION_ID_B>         ← ブラウザセッション単位、7 接続で不変
+  &ConversationId=<CONVERSATION_ID_B> ← 一時セッション全体で同一値を再利用
+  &disableMemory=1                    ← ★ 通常セッションには一切存在しないパラメータ
+  &access_token=<REDACTED_TOKEN>      ← Bearer JWT を URL クエリに直置き（aud=sydney）
+  &variants=EnableMcpServerWidgets,...(68 項目)
+  &source="officeweb"                 ← リテラル二重引用符付き
   &product=Office&agentHost=Bizchat.FullScreen&licenseType=Starter&isEdu=false
   &agent=web&scenario=OfficeWebIncludedCopilot
 ```
 
-**证据 B（har1 entry[364]/[590]/[650]/[789]/[873]/[976]，正常会话 6 条连接）**：query 中 `disableMemory` **ABSENT**；两个对话分别用 ConvId `<CONVERSATION_ID_A1>` 和 `<CONVERSATION_ID_A2>`。har1 的 chatsessionid 有两种形态：hex 无连字符（`<SESSION_ID_A_HEX>`）与标准 UUID——说明服务端对 chatsessionid 格式无强校验。
+**証拠 B（`har1` entry[364]/[590]/[650]/[789]/[873]/[976]、通常セッション 6 本の接続）**：クエリに `disableMemory` が **存在しない**。2 つの会話でそれぞれ `ConvId` `<CONVERSATION_ID_A1>` と `<CONVERSATION_ID_A2>` を使用。`har1` の `chatsessionid` にはハイフンなし hex（`<SESSION_ID_A_HEX>`）と標準 UUID の 2 形態が見られ、サーバー側は `chatsessionid` 形式に厳格な検証をかけていないことが分かる。
 
-| 参数 | har4 临时会话 | har1 正常会话 |
+| パラメータ | har4 一時セッション | har1 通常セッション |
 |---|---|---|
-| disableMemory | **1** | 不发送 |
-| ConversationId | 7 连接复用同一值 | 一个对话一个值 |
-| chatsessionid/clientrequestid/XRoutingParameterSessionKey | 每连接新 UUID，三者相等 | 同左（偶见 hex 形态） |
-| X-SessionId | 跨连接固定 | 跨连接固定 |
-| access_token | URL query 传递 | 同左 |
-| 其余全部参数 | 一致（含 variants/source 引号） | 一致 |
+| `disableMemory` | **1** | 送信しない |
+| `ConversationId` | 7 接続で同一値を再利用 | 会話ごとに 1 値 |
+| `chatsessionid` / `clientrequestid` / `XRoutingParameterSessionKey` | 接続ごとに新 UUID、3 者一致 | 同左（まれに hex 形式） |
+| `X-SessionId` | 接続をまたいで固定 | 接続をまたいで固定 |
+| `access_token` | URL クエリで送信 | 同左 |
+| その他全パラメータ | 一致（`variants`/`source` の引用符含む） | 一致 |
 
-### 1.2 WS chat payload 差异 —— **零差异**
+### 1.2 WS chat payload の差異――**差異ゼロ**
 
-对 har1 entry[364] 与 har4 entry[4] 的首条 `{"target":"chat","type":4}` 帧（SignalR 多帧粘连，用 raw_decode 取首帧）做结构 diff：
+`har1` entry[364] と `har4` entry[4] の最初の `{"target":"chat","type":4}` フレーム（SignalR 複数フレーム連結のため `raw_decode` で先頭フレームを抽出）を構造 diff した結果：
 
-- optionsSets 集合差集双向为空，33 个完全一致。**两侧都包含 `update_memory_plugin` 和 `add_custom_instructions`** —— 即临时会话的 payload 照样声明记忆能力，由 URL 层的 disableMemory 让服务端跳过执行。
-- 顶层 keys、message keys 双向差集均为空。
-- 共同关键点（复现必需）：`streamingMode:"ConciseWithPadding"`、`tone:"Magic"`、`plugins:[{"Id":"BingWebSearch","Source":"BuiltIn"}]`、`allowedMessageTypes` 含 `MemoryUpdate`/`HintInvocation` 等 31 种、`isStartOfSession:false`（首轮也是 false）、`invocationId:"0"`、`disconnectBehavior:"continue"`、双层 clientInfo（外层 + message 内层）。
+- `optionsSets` の双方向差集合は空で、33 項目が完全一致。**両側とも `update_memory_plugin` と `add_custom_instructions` を含んでいる**――つまり一時セッションの payload 側でもメモリ機能はそのまま宣言されており、URL 層の `disableMemory` によってサーバー側が実行をスキップしている。
+- トップレベルキー、`message` キーの双方向差集合もすべて空。
+- 共通の必須ポイント（再現に必要）：`streamingMode:"ConciseWithPadding"`、`tone:"Magic"`、`plugins:[{"Id":"BingWebSearch","Source":"BuiltIn"}]`、`allowedMessageTypes` に `MemoryUpdate`/`HintInvocation` 等 31 種、`isStartOfSession:false`（初回ターンも false）、`invocationId:"0"`、`disconnectBehavior:"continue"`、二重 `clientInfo`（外側＋`message` 内側）。
 
-### 1.3 ConversationId 复用模式
+### 1.3 `ConversationId` の再利用パターン
 
-**证据（har4 七连接时间线）**：
+**証拠（`har4` 7 接続タイムライン）**：
 
 ```
 entry[  4] t=14:25:35 csid=<REQ_ID_1> conv=<CONVERSATION_ID_B> chats=1 isStartOfSession=[False]
@@ -58,34 +58,34 @@ entry[194] t=14:26:39 csid=<REQ_ID_3> conv=<CONVERSATION_ID_B> chats=1
 entry[201] t=14:27:03 csid=<REQ_ID_4> conv=<CONVERSATION_ID_B> chats=1
 entry[211] t=14:27:35 csid=<REQ_ID_5> conv=<CONVERSATION_ID_B> chats=1
 entry[246] t=14:28:03 csid=<REQ_ID_RECONNECT> conv=<CONVERSATION_ID_B> chats=1 msgs=222
-entry[546] t=14:30:35 csid=<REQ_ID_RECONNECT> conv=<CONVERSATION_ID_B> chats=0 msgs=7   ← 断线重连，复用 csid，未发消息
+entry[546] t=14:30:35 csid=<REQ_ID_RECONNECT> conv=<CONVERSATION_ID_B> chats=0 msgs=7   ← 切断再接続、csid 再利用、メッセージ未送信
 ```
 
-规律：
-1. **每轮提问 = 新建一条 WS 连接**（不是长连接多轮），每连接只发 1 条 chat、invocationId 恒 `"0"`；
-2. **ConversationId 由客户端生成并跨轮复用**（整个"临时会话"就是一个 ConvId），没有独立的"创建会话"REST 调用；
-3. 断线重连时 chatsessionid 复用（entry[246]/[546] 同 csid）；
-4. 服务端回答完毕后发 SignalR Close 帧 `{"type":3,"invocationId":"0"}` 结束本轮（entry[246] 尾部 S->C 实录）。
+法則：
+1. **1 ターンの質問 ＝ 新規 WS 接続 1 本**（1 本の長時間接続で複数ターン行わない）。1 接続につき chat 送信は 1 回、`invocationId` は常に `"0"`。
+2. **`ConversationId` はクライアント生成でターン間再利用**（「一時セッション」全体が 1 つの ConvId に対応）。独立した「セッション作成」REST 呼び出しは存在しない。
+3. 切断再接続時は `chatsessionid` を再利用（entry[246]/[546] が同一 `csid`）。
+4. サーバー側は回答完了後に SignalR Close フレーム `{"type":3,"invocationId":"0"}` を送って当該ターンを終了する（entry[246] 末尾の S→C 実測）。
 
-### 1.4 Cookie / Header 差异 —— 没有 cookie
+### 1.4 Cookie / Header の差異――Cookie なし
 
-har1 与 har4 的 Chathub 握手 header 逐项对比：origin=`https://m365.cloud.microsoft`、sec-websocket-version=13 等，**两者均无 Cookie 头**（认证 100% 依赖 query 中的 access_token）。差异仅 UA 版本号（Chrome 139 vs 151）和 accept-language 权重顺序，均为环境噪声。
+`har1` と `har4` の ChatHub ハンドシェイクヘッダーを比較すると、`origin=https://m365.cloud.microsoft`、`sec-websocket-version=13` 等で一致し、**双方とも Cookie ヘッダーは一切なし**（認証は 100% クエリの `access_token` に依存）。差分は UA バージョン（Chrome 139 vs 151）と `accept-language` 重み順の環境ノイズのみ。
 
-### 1.5 REST 行为差异 —— 临时会话不触碰个性化 API
+### 1.5 REST 挙動の差異――一時セッションはパーソナライズ API に一切触れない
 
-扫描 har4 全部 560 entries：`PersonalizationUserFlags` / `CustomInstructions` / `/puds/` 调用数为 **0**。即前端进入临时会话后既不读取也不写个性化设置，记忆屏蔽完全由服务端在 WS 侧执行。
+`har4` 全 560 エントリをスキャンしたところ、`PersonalizationUserFlags` / `CustomInstructions` / `/puds/` の呼び出し数は **0 件**。フロントエンドは一時セッションに入るとパーソナライズ設定の読み書きを一切行わず、メモリ遮断は完全にサーバー側の WS 層で処理される。
 
-### 1.6 服务端响应流验证
+### 1.6 サーバー応答ストリームの検証
 
-har4 全部 S->C 帧中 `MemoryUpdate`/`memory`/`CustomInstruction`/`personaliz` 关键词命中 **0 次**（对照组 har1 也为 0，说明记忆写入是低频事件、正常闲聊不触发；但 allowedMessageTypes 声明证明该通道存在）。结合 1.1 的 URL 开关可确认：disableMemory=1 时服务端既不注入已有记忆/自定义指令到 system context，也不下发 MemoryUpdate 写入帧。
+`har4` の全 S→C フレームで `MemoryUpdate` / `memory` / `CustomInstruction` / `personaliz` のキーワードヒットは **0 件**（対照群 `har1` も 0 件のため、メモリ書き込み自体は通常の雑談では発火しにくい低頻度イベントだが、`allowedMessageTypes` 宣言からチャネルの存在自体は裏付けられる）。1.1 の URL スイッチと合わせ、`disableMemory=1` 時はサーバーが既存メモリ／カスタム指示を system context に注入せず、`MemoryUpdate` 書き込みフレームも発行しないことが確認できる。
 
 ---
 
-## 2. PersonalizationUserFlags API 全解析
+## 2. `PersonalizationUserFlags` API 完全解析
 
-来源：har6 entry[8]（GET）、entry[10]/[11]/[21]/[22]（POST ×4）。
+出典：`har6` entry[8]（GET）、entry[10]/[11]/[21]/[22]（POST ×4）。
 
-### 2.1 GET 读取
+### 2.1 GET 読み取り
 
 ```
 GET https://substrate.office.com/m365Copilot/PersonalizationUserFlags?variants=feature.EnablePersonalization
@@ -93,14 +93,14 @@ Headers:
   x-routingparameter-sessionkey: {OID}
   x-anchormailbox: Oid:{OID}@{TID}
   x-scenario: OfficeWebIncludedCopilot
-  x-clientrequestid: {32位hex随机}
+  x-clientrequestid: {32桁hexランダム}
   content-type: application/json
   Referer: https://m365.cloud.microsoft/
-  （无 Authorization/Cookie —— 浏览器侧由 Service Worker 注入 token，
-   HAR 响应元数据 _fetchedViaServiceWorker:true 佐证；Go 复现需自行加 Bearer）
+  （Authorization / Cookie なし――ブラウザ側では Service Worker がトークンを注入、
+   HAR レスポンスメタデータ _fetchedViaServiceWorker:true で裏付け済み。Go 再現時は Bearer を明示付与する必要あり）
 ```
 
-响应 200：
+レスポンス 200：
 
 ```json
 {
@@ -113,56 +113,56 @@ Headers:
 }
 ```
 
-Flag 含义：
-| Flag | 含义 | 证据 |
+フラグの意味：
+| フラグ | 意味 | 証拠 |
 |---|---|---|
-| isMemoryEnabled | 记忆功能总开关（写入+读取） | POST 切换前后遥测事件 `MemorySwitchOn`/`MemorySwitchOff`（har6 events） |
-| isCustomInstructionEnabled | 自定义指令总开关 | 遥测 `CustomInstructionToggleOn/Off` 与 POST body 一一对应 |
-| isPersonalizationEnabledByTenant | 租户管理员级个性化授权（只读，POST 不接受） | GET 返回 true 而 isMemoryEnabled=false，用户级开关在其约束下生效 |
-| isInsightsFromConversationHistoryEnabled | 从历史会话提取洞察（"洞察"类个性化） | flag 名 + 默认 false |
-| isM365GraphContentEnabled | 允许用 M365 Graph 内容（邮件/文档等）做个性化 | flag 名 + 默认 false |
+| `isMemoryEnabled` | メモリ機能のマスタースイッチ（読み書き両方） | POST 切替前後のテレメトリイベント `MemorySwitchOn`/`MemorySwitchOff`（`har6` events） |
+| `isCustomInstructionEnabled` | カスタム指示のマスタースイッチ | テレメトリ `CustomInstructionToggleOn/Off` が POST body と 1 対 1 対応 |
+| `isPersonalizationEnabledByTenant` | テナント管理者レベルのパーソナライズ許可（読み取り専用、POST 不可） | GET が true で `isMemoryEnabled=false` を返却。ユーザー側スイッチはこの制約下で機能 |
+| `isInsightsFromConversationHistoryEnabled` | 会話履歴からインサイトを抽出する（「インサイト」系パーソナライズ） | フラグ名＋デフォルト false |
+| `isM365GraphContentEnabled` | M365 Graph コンテンツ（メール・文書等）をパーソナライズに使用許可 | フラグ名＋デフォルト false |
 
 ### 2.2 POST 部分更新
 
-请求体**只携带要修改的单个字段**（PATCH 语义但用 POST 方法）：
+リクエストボディには**変更したい単一フィールドのみ**を含める（PATCH 意味論だがメソッドは POST）：
 
 ```
 POST /m365Copilot/PersonalizationUserFlags?variants=feature.EnablePersonalization
-{"isMemoryEnabled":true}    → 200 {"result":{"value":"Success","message":"Successfully updated personalization user flags.","renewCert":false,"serviceVersion":"1.0.03520.49037"}}
-{"isMemoryEnabled":false}   → 200 同上
+{"isMemoryEnabled":true}             → 200 {"result":{"value":"Success","message":"Successfully updated personalization user flags.","renewCert":false,"serviceVersion":"1.0.03520.49037"}}
+{"isMemoryEnabled":false}            → 200 同上
 {"isCustomInstructionEnabled":false} → 200 同上
 {"isCustomInstructionEnabled":true}  → 200 同上
 ```
 
-### 2.3 与 disableMemory 的关系
+### 2.3 `disableMemory` との関係
 
-三层模型：
-1. **租户层** `isPersonalizationEnabledByTenant=true` 授权个性化可用；
-2. **用户层** `isMemoryEnabled` 决定服务端是否为该用户维护/应用长期记忆（影响所有普通会话）；
-3. **会话层** WS URL `disableMemory=1` 单次会话级屏蔽，优先级最高，且不影响任何持久化 flag（har4 全程零 REST 调用即为证）。
+3 層モデル：
+1. **テナント層**：`isPersonalizationEnabledByTenant=true` がパーソナライズ利用を許可。
+2. **ユーザー層**：`isMemoryEnabled` がサーバー側で当該ユーザーの長期メモリを維持・適用するかを決定（全通常セッションに影響）。
+3. **セッション層**：WS URL の `disableMemory=1` による単一セッション単位の遮断。最優先であり、永続フラグには一切影響しない（`har4` で REST 呼び出しゼロが証拠）。
 
-variants 里同时出现 `feature.EnablePersonalization` 与 `agt_researcheragent_enableMemoryRead`（har4 URL 也带），说明 variants 只是前端能力声明，真正的门是上述三层开关。
+`variants` には `feature.EnablePersonalization` と `agt_researcheragent_enableMemoryRead` が同時に含まれている（`har4` URL にも付与）ことから、`variants` はフロントエンドの機能宣言に過ぎず、実際のゲートは上記 3 層スイッチである。
 
 ---
 
-## 3. CustomInstructions API 全流程（CRUD）
+## 3. `CustomInstructions` API 全フロー（CRUD）
 
-来源：har6 entry[23]/[27]（GET 空列表）、entry[29]（POST 创建）、entry[30]/[32]（GET 读回）、entry[33]（DELETE）、entry[35]（GET 验证删除）。
+出典：`har6` entry[23]/[27]（GET 空一覧）、entry[29]（POST 作成）、entry[30]/[32]（GET 読み戻し）、entry[33]（DELETE）、entry[35]（GET 削除確認）。
 
-### 3.1 数据结构
+### 3.1 データ構造
 
 ```json
 {"instructions":[{
   "id": "<MAILBOX_ITEM_ID>",
-  "instruction": "<指令正文>",
+  "instruction": "<指示本文>",
   "displayName": "",
   "useCase": "Copilot Custom Instruction"
 }],"result":{"value":"Success","renewCert":false,"serviceVersion":"1.0.03520.49037"}}
 ```
 
-`id` 是 base64 的 **Exchange 邮箱 ItemId**（`AAMkAG` 前缀，解码可见 mailbox GUID 与 folder/message 层级）→ 自定义指令持久化在用户邮箱里，随邮箱走而非独立 DB。
+`id` は base64 エンコードされた **Exchange メールボックス `ItemId`**（`AAMkAG` プレフィックス。デコードするとメールボックス GUID とフォルダ／メッセージ階層が現れる）→ カスタム指示は独立 DB ではなくユーザーのメールボックスに永続化されている。
 
-### 3.2 创建（POST）
+### 3.2 作成（POST）
 
 ```
 POST /m365Copilot/CustomInstructions?variants=feature.EnablePersonalization
@@ -171,32 +171,32 @@ POST /m365Copilot/CustomInstructions?variants=feature.EnablePersonalization
  "useCase":"GenericChat"}
 → 200:
 {"id":"<MAILBOX_ITEM_ID>",
- "conversationId":"<SERVER_CORRELATION_ID>",   ← 服务端内部关联 ID，非聊天会话
- "requestId":"<CLIENT_REQUEST_ID_HEX>",             ← 回显 x-clientrequestid
+ "conversationId":"<SERVER_CORRELATION_ID>",   ← サーバー内部相関 ID（チャット会話ではない）
+ "requestId":"<CLIENT_REQUEST_ID_HEX>",         ← x-clientrequestid をそのまま返却
  "telemetry":{"startTime":"2026-08-23T14:24:44.7799456Z"},
  "result":{"value":"Success","serviceVersion":"1.0.03520.49037"}}
 ```
 
-注意：创建时 `useCase` 提交 `"GenericChat"`、名称字段叫 `userAssignedName`；读回时 useCase 变成 `"Copilot Custom Instruction"`、名称字段变成 `displayName` 且值为空——**userAssignedName 未被服务端持久化**（至少 Starter license 下如此）。
+注意：作成時は `useCase` に `"GenericChat"`、名称フィールドに `userAssignedName` を送信するが、読み戻し時は `useCase` が `"Copilot Custom Instruction"`、名称フィールドが `displayName`（値は空文字）になる――**`userAssignedName` はサーバー側で永続化されていない**（少なくとも Starter ライセンス環境では）。
 
-### 3.3 注入机制
+### 3.3 注入メカニズム
 
-WS chat payload 的 optionsSets 固定含 `add_custom_instructions`（har1/har4 均有，见 §1.2）。当 `isCustomInstructionEnabled=true` 且 WS 未带 `disableMemory=1` 时，服务端自动把 instructions 数组内容拼入本轮 system context——客户端无需（也无法）在 payload 里传指令文本。这就是「把任意 system prompt 注入 M365 Copilot」的官方通道：**POST CustomInstructions 后所有后续普通会话生效，直到 DELETE**。
+WS chat payload の `optionsSets` には固定で `add_custom_instructions` が含まれる（`har1`/`har4` 双方にあり、§1.2 参照）。`isCustomInstructionEnabled=true` かつ WS に `disableMemory=1` が付いていない場合、サーバーが自動的に `instructions` 配列の内容を当該ターンの system context へ連結する（クライアント側が payload で指示文を送る必要も手段もない）。これが「任意の system prompt を M365 Copilot へ注入する」公式チャネルであり、**`POST CustomInstructions` 後は `DELETE` するまで後続の全通常セッションに適用される**。
 
-### 3.4 删除（DELETE）
+### 3.4 削除（DELETE）
 
 ```
 DELETE /m365Copilot/CustomInstructions/<MAILBOX_ITEM_ID>?variants=feature.EnablePersonalization
 → 204 No Content
 ```
 
-ItemId 作为路径段直接拼接（浏览器实际发送的是未转义原串；Go 侧建议 `url.PathEscape` 保留 `/`+ 兼容）。删除后 GET 返回 `{"instructions":[],...}`。
+`ItemId` はパスセグメントとして直接連結される（ブラウザ実測では未エスケープ生文字列を送信。Go 側では `url.PathEscape` で `/` `+` 互換を確保することを推奨）。削除後の GET は `{"instructions":[],...}` を返す。
 
 ---
 
-## 4. puds/v1/me/settings/copilot 设置解析
+## 4. `puds/v1/me/settings/copilot` 設定解析
 
-来源：har6 entry[14]/[17]。
+出典：`har6` entry[14]/[17]。
 
 ```
 PATCH https://substrate.office.com/puds/v1/me/settings/copilot
@@ -205,13 +205,13 @@ PATCH https://substrate.office.com/puds/v1/me/settings/copilot
 {"isWebSearchInWebEnabled":true}   → 204 No Content
 ```
 
-- PUDS = Personal User Data & Settings（平台统一用户设置存储），`copilot` 是其中一个 settings bag；弱 schema，PATCH 只发改动键，返回 204+新 ETag（并发控制可用 If-Match，本抓包未见客户端发 If-Match）。
-- `isWebSearchInWebEnabled`：控制 Copilot 在网页场景下的联网搜索插件。关闭后触发遥测 `WebPluginToggleOff`、UI 渲染 `WebSearchDisabledBannerRendered`；它作用于 WS payload 的 BingWebSearch plugin 执行与否。
-- 已知设置项汇总（本次抓包实证 1 个；bag 支持任意扩展键，其余如语音/视觉权限等未在本流量中出现，不作猜测）。
+- PUDS = Personal User Data & Settings（プラットフォーム統一ユーザー設定ストア）。`copilot` はその設定バッグの 1 つで、緩やかなスキーマを持ち、PATCH は変更キーのみ送信して `204`＋新 ETag を返す（楽観ロックには `If-Match` が使えるが、本キャプチャではクライアント未送信）。
+- `isWebSearchInWebEnabled`：Web 環境における Copilot の Web 検索プラグインを制御。オフにするとテレメトリ `WebPluginToggleOff` と UI 表示 `WebSearchDisabledBannerRendered` が発火し、WS payload の `BingWebSearch` プラグインの実行有無に作用する。
+- 既知の設定項目まとめ（今回実証したのは 1 項目のみ。バッグは任意拡張キーに対応するが、音声・視覚権限等は今回トラフィックに未出現のため推測しない）。
 
-### 附：遥测事件名清单（eventScope=Personalization）
+### 付録：テレメトリイベント名一覧（`eventScope=Personalization`）
 
-har6 `m365.cloud.microsoft/events` POST 体中枚举出完整前端事件面，可直接用于行为对齐/监控：
+`har6` の `m365.cloud.microsoft/events` POST ボディからフロントエンドイベント一覧を抽出済み（挙動整合・監視に活用可能）：
 
 ```
 MemorySwitchOn / MemorySwitchOff            → POST PersonalizationUserFlags {isMemoryEnabled}
@@ -222,15 +222,15 @@ CopilotPudsSettings                         → PATCH puds {isWebSearchInWebEnab
 WebPluginToggleOn/Off / WebSearchDisabledBannerRendered / WebSearchDisclaimerRendered
 ```
 
-另：`search/api/v1/userconfig`（har6 entry[3]，har1/har3 亦有）body `{"RequestedConfigTypes":["ContentSources"],"Scenario":{"Name":"officeweb"}}` 返回搜索 ContentSources 配置，属搜索插件配置而非记忆系统。
+なお、`search/api/v1/userconfig`（`har6` entry[3]、`har1`/`har3` にもあり）はボディ `{"RequestedConfigTypes":["ContentSources"],"Scenario":{"Name":"officeweb"}}` で検索の `ContentSources` 設定を返すものであり、メモリシステムではなく検索プラグイン設定に属する。
 
 ---
 
-## 5. M365-Copilot2API 功能方案：临时会话 + 记忆管理
+## 5. M365-Copilot2API 向け機能設計案：一時セッション＋メモリ管理
 
-现状：`internal/chathub/client.go:1045 BuildWSURLWithOptions(..., disableMemory bool)` 已支持拼 `disableMemory=1`（client.go:1069-1071），但未暴露到 API 面；无任何个性化代理端点。
+現状：`internal/chathub/client.go:1045` の `BuildWSURLWithOptions(..., disableMemory bool)` は既に `disableMemory=1` の付与に対応している（`client.go:1069-1071`）が、API 層へ未公開であり、パーソナライズ用のプロキシエンドポイントも未実装。
 
-### 5.1 /v1/chat/completions 扩展
+### 5.1 `/v1/chat/completions` の拡張
 
 ```jsonc
 POST /v1/chat/completions
@@ -238,21 +238,21 @@ POST /v1/chat/completions
   "model": "gpt-5.6-reasoning",
   "messages": [...],
   "metadata": {
-    "copilot_temp_session": true      // ★ 新增：置 true 则 BuildWSURLWithOptions 传 disableMemory=true
+    "copilot_temp_session": true      // ★ 新規：true なら BuildWSURLWithOptions に disableMemory=true を渡す
   }
 }
-// 兼容通道（三选一实现，推荐 metadata 为主）：
-// 1) model 别名:  "gpt-5.6-reasoning-temp"  → resolver 剥离 -temp 后缀并置 disableMemory
-// 2) header:      X-Copilot-Temp-Session: 1
+// 互換チャネル（3 択のうち 1 つを実装、metadata を推奨）：
+// 1) model エイリアス: "gpt-5.6-reasoning-temp" → resolver が -temp 接尾辞を剥がして disableMemory を有効化
+// 2) ヘッダー:        X-Copilot-Temp-Session: 1
 ```
 
-语义对齐实测：temp 会话应使用一次性 ConversationId（客户端生成 UUID），请求结束不入库（或入库打 `ephemeral` 标记供清理任务回收），绝不复用既有会话 ConvId——避免把临时上下文污染进持久会话树。
+実測に準拠した意味論：temp セッションでは使い捨ての `ConversationId`（クライアント生成 UUID）を使用し、リクエスト終了時に永続保存しない（または `ephemeral` フラグを付けてクリーンアップ対象にする）。既存の永続会話の `ConvId` を決して再利用しないことで、一時コンテキストによる永続会話ツリーの汚染を防ぐ。
 
-### 5.2 新增记忆管理端点（反向代理 substrate）
+### 5.2 新規メモリ管理エンドポイント（substrate へのリバースプロキシ）
 
 ```
-GET    /v1/memory/flags                 → GET  PersonalizationUserFlags（原样透传 JSON）
-PATCH  /v1/memory/flags                 → POST PersonalizationUserFlags（body 原样转发，天然部分更新）
+GET    /v1/memory/flags                 → GET  PersonalizationUserFlags（JSON をそのまま透過）
+PATCH  /v1/memory/flags                 → POST PersonalizationUserFlags（body をそのまま転送、部分更新に自然対応）
 GET    /v1/memory/instructions          → GET  CustomInstructions
 PUT    /v1/memory/instructions          → POST CustomInstructions
          body: {"instruction": "...", "useCase": "GenericChat"}
@@ -261,55 +261,55 @@ PATCH  /v1/memory/settings              → PATCH puds/v1/me/settings/copilot
          body: {"isWebSearchInWebEnabled": false}
 ```
 
-鉴权沿用现有 API key 体系；管理类操作建议仅 admin key 可用（对齐 internal/web/admin_security.go 既有模式）。
+認証は既存の API キー体系を踏襲し、管理系操作は admin キー限定とすることを推奨（`internal/web/admin_security.go` の既存パターンに整合）。
 
-### 5.3 Go 实现要点
+### 5.3 Go 実装上の要点
 
-1. **认证头**：浏览器经 Service Worker 注入 token（HAR 无 Authorization 头的直接原因，`_fetchedViaServiceWorker:true` 佐证）；Go 直连必须显式加 `Authorization: Bearer <acc.AccessToken>`，scope 需含 `sydney.readwrite`/M365Chat.Read（JWT scp 实测含 `M365Chat.Read sydney.readwrite`）。
-2. **必带头**：`x-anchormailbox: Oid:{OID}@{TID}`、`x-routingparameter-sessionkey: {OID}`、`x-scenario: OfficeWebIncludedCopilot`、`x-clientrequestid: {32hex}`、`content-type: application/json`。缺 anchor mailbox 可能被路由拒。
-3. **DELETE ItemId**：base64 含 `/ + =`，用 `url.PathEscape` 并保留原始大小写；不要 QueryEscape。
-4. **flags 缓存**：GET flags 结果按账号缓存（TTL ~60s），chat 路径无需每次查询——因为临时性由 WS URL 控制，与 flags 解耦。
-5. **system prompt 注入路径**：OpenAI 兼容层的 system message 有两种落地方式：(a) 仅本次有效 → 拼进首条 user text 或 per-request optionsSets（未观测到专用字段，风险高）；(b) 持久生效（实测可靠）→ PUT /v1/memory/instructions 写入后由服务端自动注入。推荐 (b) 并在文档注明全局副作用。
-6. **会话收尾**：服务端以 `{"type":3}` Close 帧结束每轮，客户端读到 type:3 即可关连接换新；勿在同一连接发 invocationId>0 的第二条 chat（抓包显示前端从不这么做）。
-7. **puds ETag**：204 响应带弱 ETag，若做设置回写冲突检测可在 PATCH 加 `If-Match`（可选增强，非必需）。
+1. **認証ヘッダー**：ブラウザは Service Worker 経由でトークンを注入するため HAR 上に `Authorization` ヘッダーが現れない（`_fetchedViaServiceWorker:true` が証拠）。Go 直結時は必ず `Authorization: Bearer <acc.AccessToken>` を明示付与し、scope に `sydney.readwrite` / `M365Chat.Read` が含まれることを保証する。
+2. **必須ヘッダー**：`x-anchormailbox: Oid:{OID}@{TID}`、`x-routingparameter-sessionkey: {OID}`、`x-scenario: OfficeWebIncludedCopilot`、`x-clientrequestid: {32hex}`、`content-type: application/json`。anchor mailbox が欠けるとルーティングで拒否される可能性がある。
+3. **DELETE `ItemId`**：base64 に `/` `+` `=` を含むため `url.PathEscape` を用いて大文字小文字を保持する（`QueryEscape` は使用しない）。
+4. **flags キャッシュ**：GET flags の結果はアカウント単位で約 60 秒キャッシュする。一時セッション制御は WS URL 側で完結し flags と分離されているため、chat 経路で毎回問い合わせる必要はない。
+5. **system prompt 注入経路**：OpenAI 互換層の system message 反映方法は 2 通りある。(a) 当該ターン限り → 先頭 user テキストへ連結または per-request `optionsSets`（専用フィールド未観測でリスク高）、(b) 永続反映（実測で確実）→ `PUT /v1/memory/instructions` 書き込み後にサーバーが自動注入。(b) を推奨し、グローバルな副作用がある旨をドキュメントに明記する。
+6. **セッション終了処理**：サーバーは毎ターン `{"type":3}` Close フレームで終了するため、`type:3` を受信したら接続を閉じて新規接続へ切り替える。同一接続で `invocationId>0` の 2 発目の chat を送ってはならない（キャプチャ上フロントエンドは一切行わない）。
+7. **puds ETag**：204 レスポンスに弱 ETag が返るため、更新競合を検出したい場合は PATCH に `If-Match` を付与できる（任意拡張）。
 
-### 5.4 风险提示
+### 5.4 リスク上の注意
 
-- CustomInstructions 写入的是用户真实 M365 账号的邮箱存储，多租户共享账号池时会互相污染——instructions CRUD 必须绑定 account_id 维度并在 UI 上警示。
-- `isPersonalizationEnabledByTenant=false` 的租户下 flags POST 可能被拒（本次抓包未覆盖该分支），实现时对非 Success result 做透传报错。
+- `CustomInstructions` は実際の M365 アカウントのメールボックスに書き込まれるため、マルチテナントでアカウントプールを共有している環境では相互汚染が起きる。instructions CRUD は必ず `account_id` 単位に紐付け、UI 上でも警告を表示すること。
+- `isPersonalizationEnabledByTenant=false` のテナントでは flags POST が拒否される可能性がある（本キャプチャでは未検証）。`Success` 以外の `result` はそのままエラーとして透過返却すること。
 
 ---
 
-## 附录：证据索引
+## 付録：証拠インデックス
 
-| 结论 | 位置 |
+| 結論 | 箇所 |
 |---|---|
-| disableMemory=1 全部 7 连接 | har4 entry[4,163,194,201,211,246,546] request.url |
-| 正常会话无 disableMemory | har1 entry[364,590,650,789,873,976] |
-| payload 零差异（optionsSets 33 公共） | har1 e364 vs har4 e4 首条 target:chat 帧 raw_decode diff |
-| ConvId 复用 / 每轮一连接 / type:3 收尾 | har4 连接时间线 + entry[246] 尾部帧 |
-| flags GET 五字段响应 | har6 entry[8] response.content.text |
-| flags POST 部分更新 ×4 | har6 entry[10,11,21,22] postData.text |
-| instructions 空表→建→读→删→验空 | har6 entry[23,29,30,33,35] |
-| POST body 三字段 / userAssignedName 不回显 | har6 entry[29] vs entry[30] |
-| puds PATCH + 弱 ETag | har6 entry[14,17] response.headers.etag |
-| SW 注入 token（无 Authorization 头） | har6 entry[8,14] headers + _fetchedViaServiceWorker |
-| 遥测事件名全集 | har6 m365.cloud.microsoft/events entry[24,28] 等 |
-| 临时会话零个性化 REST | har4 全量 URL 扫描 0 hits |
+| 全 7 接続で `disableMemory=1` | `har4` entry[4,163,194,201,211,246,546] `request.url` |
+| 通常セッションに `disableMemory` なし | `har1` entry[364,590,650,789,873,976] |
+| payload 差異ゼロ（`optionsSets` 33 件共通） | `har1` e364 vs `har4` e4 先頭 `target:chat` フレーム `raw_decode` diff |
+| `ConvId` 再利用／1 ターン 1 接続／`type:3` 終端 | `har4` 接続タイムライン＋entry[246] 末尾フレーム |
+| flags GET 5 フィールド応答 | `har6` entry[8] `response.content.text` |
+| flags POST 部分更新 ×4 | `har6` entry[10,11,21,22] `postData.text` |
+| instructions 空→作成→取得→削除→空確認 | `har6` entry[23,29,30,33,35] |
+| POST body 3 フィールド／`userAssignedName` 非永続 | `har6` entry[29] vs entry[30] |
+| puds PATCH ＋ 弱 ETag | `har6` entry[14,17] `response.headers.etag` |
+| SW トークン注入（`Authorization` ヘッダーなし） | `har6` entry[8,14] headers ＋ `_fetchedViaServiceWorker` |
+| テレメトリイベント名全集 | `har6` `m365.cloud.microsoft/events` entry[24,28] 等 |
+| 一時セッションでパーソナライズ REST ゼロ | `har4` 全 URL スキャン 0 hits |
 
 ---
 
-## 落地清单
+## 実装チェックリスト
 
-> 本报告的功能方案与实现要点汇总，详细依据见上文 §5。
+> 本レポートの機能設計と実装要点まとめ。詳細は §5 参照。
 
-- [ ] `/v1/chat/completions` 支持 `metadata.copilot_temp_session=true` → BuildWSURLWithOptions 传 disableMemory=true（兼容通道三选一：metadata / model 别名 `-temp` 后缀 / X-Copilot-Temp-Session 头，推荐 metadata）
-- [ ] temp 会话使用一次性客户端生成 ConversationId，请求结束不入库（或打 ephemeral 标记供清理任务回收）
-- [ ] 新增记忆管理端点反向代理 substrate：GET/PATCH `/v1/memory/flags`、GET/PUT/DELETE `/v1/memory/instructions`、PATCH `/v1/memory/settings`
-- [ ] Go 直连必带头：Authorization Bearer + x-anchormailbox + x-routingparameter-sessionkey + x-scenario + x-clientrequestid
-- [ ] DELETE CustomInstructions 的 ItemId 用 url.PathEscape（保留 `/` `+`），勿 QueryEscape
-- [ ] GET flags 结果按账号缓存 ~60s；临时性由 WS URL 控制，与 flags 解耦
-- [ ] system prompt 注入推荐持久 instructions 通道，并在文档注明全局副作用
-- [ ] 读到 SignalR type:3 Close 帧即收尾换新连接；勿在同一连接发 invocationId>0 的第二条 chat
-- [ ] instructions CRUD 绑定 account_id 维度，防共享账号池交叉污染并在 UI 警示
-- [ ] flags POST 对非 Success result 透传报错（isPersonalizationEnabledByTenant=false 分支未实测）
+- [ ] `/v1/chat/completions` で `metadata.copilot_temp_session=true` に対応 → `BuildWSURLWithOptions` へ `disableMemory=true` を渡す（互換チャネルは metadata / model `-temp` 接尾辞 / `X-Copilot-Temp-Session` ヘッダーから選択、metadata 推奨）
+- [ ] temp セッションは使い捨てのクライアント生成 `ConversationId` を用い、終了時に永続保存しない（または `ephemeral` フラグで回収対象化）
+- [ ] substrate をリバースプロキシするメモリ管理エンドポイントを追加：`GET`/`PATCH /v1/memory/flags`、`GET`/`PUT`/`DELETE /v1/memory/instructions`、`PATCH /v1/memory/settings`
+- [ ] Go 直結の必須ヘッダーを付与：`Authorization: Bearer` ＋ `x-anchormailbox` ＋ `x-routingparameter-sessionkey` ＋ `x-scenario` ＋ `x-clientrequestid`
+- [ ] `DELETE CustomInstructions` の `ItemId` には `url.PathEscape` を使用（`/` `+` を保持、`QueryEscape` 禁止）
+- [ ] GET flags 結果をアカウント単位で約 60 秒キャッシュ（一時性は WS URL で独立制御）
+- [ ] system prompt 注入は永続 instructions チャネルを推奨し、グローバル副作用をドキュメントに明記
+- [ ] SignalR `type:3` Close フレーム受信時に接続を閉じて新規接続へ切り替え（同一接続で `invocationId>0` の 2 回目 chat を送らない）
+- [ ] instructions CRUD を `account_id` 単位にバインドし、共有アカウントプールでの相互汚染防止と UI 警告を実装
+- [ ] flags POST で `Success` 以外の `result` をそのままエラー透過（`isPersonalizationEnabledByTenant=false` 分岐は未実測）

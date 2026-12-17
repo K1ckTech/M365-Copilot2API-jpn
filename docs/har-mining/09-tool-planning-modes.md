@@ -1,18 +1,17 @@
-# 09 工具调用两种模式：router 可用、native 不成立
+# 09 ツール呼び出し 2 モード比較：router は実用可能、native は成立せず
 
-本报告记录 `toolPlanningMode` 两个取值的实测差异。结论基于 2026-10-03 ~ 10-06 用三个真实
-agent（opencode / codex / claude-code）在生产网关上的端到端压测，不是代码推断。
+本レポートは `toolPlanningMode` の 2 つの設定値における実測差異を記録したものです。結論はコードからの推測ではなく、2026-10-03〜10-06 にかけて 3 つの実エージェント（opencode / codex / claude-code）を用いて本番ゲートウェイ上で実施した E2E テストに基づいています。
 
-## 结论
+## 結論
 
-| 模式 | 工具调用 | 工具轮次旁白 | 结论 |
+| モード | ツール呼び出し | ツールラウンド時の前置き発言 | 結論 |
 |---|---|---|---|
-| `router`（默认） | 可用 | 无 | **保持默认** |
-| `native` | 不生效 | 有 | 本部署下不可用 |
+| `router`（デフォルト） | 利用可能 | なし | **デフォルト維持** |
+| `native` | 機能しない | あり | 本デプロイ環境では利用不可 |
 
-## 实测数据
+## 実測データ
 
-`native` 模式下，三个 agent 的工具调用**全部为空**，模型明确回复工具不可用：
+`native` モードでは 3 つのエージェントすべてでツール呼び出しが**完全に空**となり、モデルはツールが利用できないと明示的に返答しました：
 
 ```json
 {"type":"event","t":11914,"event":{"type":"message.part.updated",
@@ -20,107 +19,93 @@ agent（opencode / codex / claude-code）在生产网关上的端到端压测，
     "text":"I can\u2019t call `get_weather` because that tool isn\u2019t available in this chat"}}}}
 ```
 
-三个 agent 的会话目录里都没有产生目标文件，`trace.jsonl` 里 `tool_use` 事件数为 0。
+3 つのエージェントのセッションディレクトリに対象ファイルは一切生成されず、`trace.jsonl` 内の `tool_use` イベント数も 0 でした。
 
-## 关键证据
+## 決定的な根拠
 
-**一、M365 不接受客户端内联声明的 API 插件。**
+**1. M365 はクライアント側でインライン宣言した API プラグインを受理しない。**
 
-网关把客户端工具作为 plugins 下发（`internal/chathub/tools.go:clientPlugins`）。做了三组实验，全部返回同一个"工具不可用"：
+ゲートウェイはクライアントツールを plugins として送信しています（`internal/chathub/tools.go:clientPlugins`）。3 パターンの実験を行いましたが、いずれも同じ「ツール不可」が返りました：
 
-| 实验 | 变量 | 结果 |
+| 実験 | 変数 | 結果 |
 |---|---|---|
-| 基线 | `{"Id":name,"Source":"API",...}` | 工具不可用 |
-| 关 MCP 插件 | 只保留内联 API 插件，去掉 `mcp-gateway` | 工具不可用 |
-| 补 HAR 观察字段 | 加 `IsThirdPartyPluginSource` / `IsGraphConnectorPluginType` | 工具不可用 |
+| ベースライン | `{"Id":name,"Source":"API",...}` | ツール不可 |
+| MCP プラグイン無効化 | インライン API プラグインのみ残し `mcp-gateway` を除去 | ツール不可 |
+| HAR 観測フィールド追加 | `IsThirdPartyPluginSource` / `IsGraphConnectorPluginType` を追加 | ツール不可 |
 
-排除的是"格式不对"和"MCP 插件挡住了内联插件"，指向的是上游根本不接受客户端自定义插件。
+これにより「フォーマット不正」や「MCP プラグインによる干渉」の可能性は排除され、上流自体がクライアント独自のカスタムプラグインを受け付けていないことが示されました。
 
-**二、HAR 里没有任何客户端自定义工具被调用的样例。**
+**2. HAR 内にクライアント独自ツールが呼び出された実例が 1 件も存在しない。**
 
-`02-hidden-endpoints.md` 里的 `TriggerPlugin` / `HintInvocation` / `ResumePluginAuth`
-等帧类型，来自 `allowedMessageTypes` 枚举——那是"允许出现"的清单，不是实际抓到的帧。
-对 6 个 HAR 全文搜索 `TriggerPlugin`，**0 命中**。
+`02-hidden-endpoints.md` に記載された `TriggerPlugin` / `HintInvocation` / `ResumePluginAuth` 等のフレーム種別は `allowedMessageTypes` 列挙に由来するものであり、「出現し得る候補一覧」であって実際にキャプチャされたフレームではありません。6 つの HAR を全文検索しても `TriggerPlugin` のヒット数は **0 件** でした。
 
-唯一被实证的插件是内置的：
+唯一実証されているプラグインは組み込みのものです：
 
 ```json
 "plugins":[{"id":"BingWebSearch","source":"BuiltIn",
             "isThirdPartyPluginSource":false,"isGraphConnectorPluginType":false}]
 ```
 
-注意这是 **BuiltIn**。`Source:"API"` 的客户端插件在 HAR 中从未出现。
+これは **BuiltIn** であり、`Source:"API"` のクライアントプラグインは HAR に一度も出現していません。
 
-**三、`clientPlugins` 的 `Source:"API"` 分支缺少协议依据。**
+**3. `clientPlugins` の `Source:"API"` 分岐にプロトコル上の裏付けがない。**
 
-`docs/har-mining/01-ws-protocol-payload.md` §5.6 (F13) 记录的插件默认值只有
-`BingWebSearch`。API 源插件的字段形态、回调方式、结果回填格式，在现有 HAR 证据里
-都是空白。
+`docs/har-mining/01-ws-protocol-payload.md` §5.6 (F13) に記録されているプラグインのデフォルト値は `BingWebSearch` のみです。API ソース型プラグインのフィールド形式、コールバック方式、結果の書き戻しフォーマットはいずれも既存の HAR 証拠では空白のままです。
 
-## 为什么 `router` 能工作
+## なぜ `router` モードは動作するのか
 
-`router` 不依赖上游发出工具调用。网关自己跑一次路由模型调用，从文本里解析出工具决策，
-再把 `tool_calls` 直接返回给客户端，由客户端执行。闭环完全在本地，所以稳定可用。
+`router` は上流からのツール呼び出し発行に依存しません。ゲートウェイ自身がルーティング用のモデル呼び出しを実行し、テキストからツール実行判断を解析して `tool_calls` をクライアントへ直接返却し、クライアント側で実行させます。閉ループが完全にローカル側で完結するため安定して動作します。
 
-代价是那次路由调用只输出工具决策、不含文本——这就是 issue #102 反馈的"工具轮次
-不说话"的来源。
+その代償として、このルーティング呼び出しはツール判断のみを出力し本文テキストを含みません。これが issue #102 で報告された「ツール実行ターンで何も発言しない」現象の原因でした。
 
-### 提示词能改善吗
+### プロンプトで改善できるか
 
-部分能，但不能根治。在 router 模式下，工具协议提示词里加"每次工具调用前先说一句"
-后，模型确实开始输出意图：
+部分的には可能ですが、根本解決にはなりません。router モードのツールプロトコルプロンプトに「ツール呼び出しの前に一言意図を述べる」旨を追加したところ、モデルは実際に意図を出力するようになりました：
 
 ```
 codex:    "I'll create `note.txt` in the current workspace, then list the directory to verify it."
-claude-code: "我会在当前工作目录创建 `note.txt`，随后运行 `dir` 检查文件是否存在。"
+claude-code: "現在の作業ディレクトリに `note.txt` を作成し、その後 `dir` を実行してファイルの存在を確認します。"
 ```
 
-但这段旁白此前会被围栏缓冲逻辑吞掉或错序——那是 issue #102 的真凶，已由
-`a661371` / `6215351` 修复。所以"看起来不说话"是提示词 + 围栏缓冲两个问题叠加，
-修掉后者之后前者的效果才显现。
+ただし以前はこの前置きテキストがフェンスバッファリング処理によって飲み込まれたり順序が乱れたりしており、それが issue #102 の真因でした（`a661371` / `6215351` で修正済み）。したがって「発言しないように見えた」のはプロンプトとフェンスバッファリングの 2 つの問題が重なっていたためであり、後者を修正して初めて前者の効果が現れました。
 
-## 给社区的提示
+## コミュニティ向け案内
 
-如果你的部署里 `native` 模式不生效（工具始终不被调用、模型回复"工具不可用"），
-请切回 `router`：
+お使いの環境で `native` モードが機能しない（ツールが一切呼ばれずモデルが「ツール不可」と返答する）場合は、`router` へ戻してください：
 
 ```json
 { "toolPlanningMode": "router" }
 ```
 
-或 `POST /api/admin/settings` 修改。该字段可热更新，无需重启。
+または `POST /api/admin/settings` から変更できます。この設定は再起動不要でホットリロードされます。
 
-要让 native 真正可用，需要先补齐上游协议证据：
+`native` を実際に機能させるには、まず上流プロトコルの証拠を補完する必要があります：
 
-1. 一个能成功调用自定义工具的真实客户端 HAR（能拿到 `Source:"API"` 插件的完整生命周期：
-   声明 → 调用 → 参数增量 → 结果回填）；
-2. 或把网关的 MCP 端点暴露到 M365 云端可达的地址，让上游能真正回调
-   （当前网关下发的是本机 `http://<host>/v1/mcp/sse`，M365 服务器访问不到）。
+1. カスタムツールの呼び出しに成功している実クライアントの HAR（`Source:"API"` プラグインの完全なライフサイクル：宣言 → 呼び出し → 引数増分 → 結果返却を採取できるもの）
+2. または、ゲートウェイの MCP エンドポイントを M365 クラウドから到達可能なアドレスへ公開し、上流から実際にコールバックできるようにすること（現行ゲートウェイが通知する `http://<host>/v1/mcp/sse` はローカルアドレスであり、M365 サーバーから到達不可）
 
-在这两点之一成立之前，`native` 只是一个未经验证的假设路径。
+これら 2 点のいずれかが成立するまで、`native` は未検証の仮説パスにとどまります。
 
-## 关联
+## 関連コード
 
-- `internal/web/tool_planning.go` — 模式选择
-- `internal/web/server.go` — router 分支（`planningMode == "router" && body.Stream`）、
-  native 分支（`buildAnswerRequest` 中透传 `req.Tools`）
-- `internal/chathub/tools.go` — `clientPlugins`，plugins 下发
-- `internal/chathub/tool_protocol.go` — 围栏协议提示词
-- `internal/web/fence_stream.go` — 围栏缓冲与顺序（issue #102 修复）
+- `internal/web/tool_planning.go` — モード選択
+- `internal/web/server.go` — router 分岐（`planningMode == "router" && body.Stream`）、native 分岐（`buildAnswerRequest` で `req.Tools` を透過渡し）
+- `internal/chathub/tools.go` — `clientPlugins`、plugins 送信
+- `internal/chathub/tool_protocol.go` — フェンスプロトコルプロンプト
+- `internal/web/fence_stream.go` — フェンスバッファリングと順序制御（issue #102 修正）
 
-## 复现方式
+## 再現手順
 
-`tests/agents/harness/` 下是真 agent 驱动：
+`tests/agents/harness/` に実エージェント用ハーネスがあります：
 
 ```powershell
 $env:M365_API_KEY = '<key>'
 
-# 三 agent 并发跑同一提示
+# 3 エージェント並列で同一プロンプトを実行
 .\invoke.ps1 -Agent opencode,codex,claude-code -Prompt 'Create note.txt, run dir, then tell me what you did.'
 
-# 切到 native 再跑一次，对比 tool_use 事件数
+# native に切り替えて再実行し、tool_use イベント数を比較
 .\invoke.ps1 -Agent claude-code -Prompt 'Create note.txt and run dir'
 ```
 
-每个会话目录下的 `trace.jsonl` 记录全部事件与毫秒时间戳，`api-key.txt` 不入库
-（见 `.gitignore`）。
+各セッションディレクトリ内の `trace.jsonl` に全イベントとミリ秒タイムスタンプが記録されます。`api-key.txt` はリポジトリに含まれません（`.gitignore` 参照）。

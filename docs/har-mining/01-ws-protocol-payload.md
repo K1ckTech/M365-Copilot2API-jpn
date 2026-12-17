@@ -1,117 +1,111 @@
-# HAR 逆向报告 01：Chathub WebSocket 协议与 chatPayload 字段级还原
+# HAR リバースエンジニアリングレポート 01：ChatHub WebSocket プロトコルと `chatPayload` のフィールドレベル復元
 
-> **本文档回答什么问题**：浏览器到底如何构造 Chathub WebSocket 连接与 chat 载荷——升级 URL 的每个 query 参数从哪来、SignalR 帧按什么顺序发送、chatPayload 每个字段的浏览器真实取值是什么，以及 Go 实现（internal/chathub/client.go）与浏览器行为的逐项差异与改动建议。
+> **本ドキュメントが答える問い**：ブラウザは ChatHub WebSocket 接続と chat ペイロードを具体的にどう組み立てているか――アップグレード URL の各クエリパラメータの出所、SignalR フレームの送信順序、`chatPayload` 各フィールドのブラウザ実測値、および Go 実装（`internal/chathub/client.go`）とブラウザ挙動の逐一差分・改修提案。
 >
-> 挖掘对象：`wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tid}` 升级请求、SignalR 帧序列、
-> `chatPayload`（type:4 target:chat）字段构造，以及 m365.cloud.microsoft 前端 JS chunk 中的
-> BuildWSURL / Sydney client 构造代码。
+> 調査対象：`wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tid}` アップグレードリクエスト、SignalR フレームシーケンス、`chatPayload`（`type:4` `target:chat`）フィールド構成、および `m365.cloud.microsoft` フロントエンド JS チャンク内の `BuildWSURL` / Sydney クライアント構築コード。
 >
-> 对照代码：`internal/chathub/client.go`（BuildWSURLWithOptions / chatPayload）
+> 照合コード：`internal/chathub/client.go`（`BuildWSURLWithOptions` / `chatPayload`）
 >
-> 数据源：
-> | 文件 | 大小 | entries | Chathub WS 升级 | _webSocketMessages |
+> データソース：
+> | ファイル | サイズ | entries | ChatHub WS アップグレード | `_webSocketMessages` |
 > |---|---|---|---|---|
-> | har1.har | 79 MB | 1105 | 6 (#364,#590,#650,#789,#873,#976) | 373 帧 |
-> | har2.har | 14 MB | 172 | 0 | 0 |
-> | har3.har | 24 MB | 230 | 0 | 0 |
-> | har4.har | 69 MB | 560 | 7 (#4,#163,#194,#201,#211,#246,#546) | 530 帧 |
-> | har5.har | 37 MB | 127 | 0 | 0 |
-> | har6.har | 1.1 MB | 36 | 0 | 0 |
+> | `har1.har` | 79 MB | 1105 | 6 (`#364,#590,#650,#789,#873,#976`) | 373 フレーム |
+> | `har2.har` | 14 MB | 172 | 0 | 0 |
+> | `har3.har` | 24 MB | 230 | 0 | 0 |
+> | `har4.har` | 69 MB | 560 | 7 (`#4,#163,#194,#201,#211,#246,#546`) | 530 フレーム |
+> | `har5.har` | 37 MB | 127 | 0 | 0 |
+> | `har6.har` | 1.1 MB | 36 | 0 | 0 |
 >
-> 关键幸运点：har1/har4 的 HAR **包含 `_webSocketMessages`**（共 903 帧），
-> 因此本文所有 payload 结论均来自**浏览器实际发送的字节**，而非推测。
-> JS 结论来自 HAR 内嵌的 response.content.text（1023 个 JS entry，约 87 MB）。
+> 重要な点：`har1`/`har4` の HAR には **`_webSocketMessages`（計 903 フレーム）が含まれている**ため、本ドキュメントのペイロード結論はすべて推測ではなく**ブラウザが実際に送信したバイト列**に基づいている。JS に関する結論も HAR に埋め込まれた `response.content.text`（1,023 件の JS エントリ、約 87 MB）から抽出している。
 
 ---
 
-## 目录
+## 目次
 
-1. [WS 升级请求 query 参数全表](#1-ws-升级请求-query-参数全表)
-2. [JS 源码还原：浏览器端 BuildWSURL](#2-js-源码还原浏览器端-buildwsurl)
-3. [variants 精确 diff（HAR vs Go）](#3-variants-精确-diffhar-vs-go)
-4. [SignalR 帧序列协议（含 AttachToSession 与双 Metrics）](#4-signalr-帧序列协议)
-5. [chatPayload 字段级对比（argument 层 / message 层）](#5-chatpayload-字段级对比)
-6. [tone / streamingMode / optionsSets 枚举与机制](#6-tone--streamingmode--optionssets)
-7. [CreateConversation 与 conversationId 来源](#7-createconversation-与-conversationid-来源)
-8. [UploadFile 上传协议补充](#8-uploadfile-上传协议补充)
-9. [Go 改动建议汇总（伪代码/diff 级）](#9-go-改动建议汇总)
-10. [附录：证据索引](#10-附录证据索引)
+1. [WS アップグレードリクエストのクエリパラメータ全表](#1-ws-アップグレードリクエストのクエリパラメータ全表)
+2. [JS ソース復元：ブラウザ側 `BuildWSURL`](#2-js-ソース復元ブラウザ側-buildwsurl)
+3. [`variants` の厳密な diff（HAR vs Go）](#3-variants-の厳密な-diffhar-vs-go)
+4. [SignalR フレームシーケンスプロトコル（`AttachToSession` と二重 `Metrics` を含む）](#4-signalr-フレームシーケンスプロトコル)
+5. [`chatPayload` フィールドレベル比較（`argument` 層／`message` 層）](#5-chatpayload-フィールドレベル比較)
+6. [`tone` / `streamingMode` / `optionsSets` の列挙と仕組み](#6-tone--streamingmode--optionssets)
+7. [`CreateConversation` と `conversationId` の由来](#7-createconversation-と-conversationid-の由来)
+8. [`UploadFile` アップロードプロトコル補足](#8-uploadfile-アップロードプロトコル補足)
+9. [Go 改修提案まとめ（擬似コード／diff レベル）](#9-go-改修提案まとめ)
+10. [付録：証拠インデックス](#10-付録証拠インデックス)
 
 ---
 
-## 1. WS 升级请求 query 参数全表
+## 1. WS アップグレードリクエストのクエリパラメータ全表
 
-样本：13 个升级请求全部 101 Switching Protocols。
-URL 形态：`wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tid}?{query}`
-（har1 六次为 oid `<USER_A_OID>@<TENANT_ID>`；har4 七次为 `<USER_B_OID>@<TENANT_ID>`）
+サンプル：13 件のアップグレードリクエストすべてが `101 Switching Protocols`。
+URL 形式：`wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tid}?{query}`
+（`har1` の 6 回は `<USER_A_OID>@<TENANT_ID>`、`har4` の 7 回は `<USER_B_OID>@<TENANT_ID>`）
 
-### 1.1 参数出现统计
+### 1.1 パラメータ出現統計
 
-| 参数 | 出现次数/13 | 示例值 | Go BuildWSURL 是否有 | 差异说明 |
+| パラメータ | 出現数 / 13 | 例 | Go `BuildWSURL` 有無 | 差分説明 |
 |---|---|---|---|---|
-| chatsessionid | 13 | `<REQ_ID_RECONNECT>` | ✅ = requestID | 一致。但见 §2：仅 reconnect 模式才发 |
-| clientrequestid | 13 | 同上 | ✅ = requestID | 一致（小写驼峰形态） |
-| XRoutingParameterSessionKey | 13 | 同上 | ✅ = requestID | 一致。三值始终相同 |
-| X-SessionId | 13 | `<SESSION_ID_B>` | ✅ = sessionID | **页面级会话 ID**，跨全部 13 次连接复用（har1 内恒为 `<SESSION_ID_A>`）；Go 每次 Chat 随机生成 |
-| ConversationId | 13 | `<CONVERSATION_ID_B>` | ✅ | 多轮复用同一 ID（har4 中 7 连接共用）；Go 单轮即换 |
-| access_token | 13 | `<REDACTED_TOKEN>` len≈3471 | ✅ | 一致，token 只走 query，无 Authorization 头 |
-| source | 13 | `"officeweb"`（带引号） | ✅ | 一致，引号原样传输未转义 |
-| product | 13 | `Office` | ✅ | 一致 |
-| agentHost | 13 | `Bizchat.FullScreen` | ✅ | 一致 |
-| licenseType | 13 | `Starter` | ✅ | 一致（默认 Starter） |
-| agent | 13 | `web` | ✅ | 一致 |
-| scenario | 13 | `OfficeWebIncludedCopilot` | ✅ | 一致（默认 OfficeWebIncludedCopilot） |
-| isEdu | 13 | `false` | ✅ | 一致 |
-| disableMemory | 7（仅 har4 全部 7 次） | `1` | ✅ 条件 | **JS 语义是 isInPrivateChat（隐私聊天）**，非通用"关记忆"开关，见 §2 |
-| variants | 13 | 2163 字符 CSV | ✅ 但内容过时 | 见 §3 diff：HAR +16 / −4 |
+| `chatsessionid` | 13 | `<REQ_ID_RECONNECT>` | ✅ `= requestID` | 一致。ただし §2 参照：reconnect モード時のみ付与 |
+| `clientrequestid` | 13 | 同上 | ✅ `= requestID` | 一致（小文字形式） |
+| `XRoutingParameterSessionKey` | 13 | 同上 | ✅ `= requestID` | 一致。3 値は常に同一 |
+| `X-SessionId` | 13 | `<SESSION_ID_B>` | ✅ `= sessionID` | **ページ単位のセッション ID**。全 13 接続で再利用（`har1` 内は常に `<SESSION_ID_A>`）。Go は毎回 Chat でランダム生成 |
+| `ConversationId` | 13 | `<CONVERSATION_ID_B>` | ✅ | マルチターンで同一 ID を再利用（`har4` 7 接続共有）。Go は単一ターンで差し替え |
+| `access_token` | 13 | `<REDACTED_TOKEN>` len≒3471 | ✅ | 一致。トークンはクエリのみ、`Authorization` ヘッダーなし |
+| `source` | 13 | `"officeweb"`（引用符付き） | ✅ | 一致。引用符をそのまま送信 |
+| `product` | 13 | `Office` | ✅ | 一致 |
+| `agentHost` | 13 | `Bizchat.FullScreen` | ✅ | 一致 |
+| `licenseType` | 13 | `Starter` | ✅ | 一致（デフォルト `Starter`） |
+| `agent` | 13 | `web` | ✅ | 一致 |
+| `scenario` | 13 | `OfficeWebIncludedCopilot` | ✅ | 一致（デフォルト `OfficeWebIncludedCopilot`） |
+| `isEdu` | 13 | `false` | ✅ | 一致 |
+| `disableMemory` | 7（`har4` 全 7 回のみ） | `1` | ✅ 条件付き | **JS 上の意味は `isInPrivateChat`（プライベートチャット）** であり汎用の「メモリオフ」スイッチではない、§2 参照 |
+| `variants` | 13 | 2,163 文字 CSV | ✅ ただし内容が古い | §3 diff 参照：HAR +16 / −4 |
 
-### 1.2 升级请求头要点
+### 1.2 アップグレードリクエストヘッダーの要点
 
-- `Origin: https://m365.cloud.microsoft`（无尾斜杠）— Go `NewClient()` 一致 ✓ (client.go:303)
-- UA：抓包为 Chrome 系 `Mozilla/5.0 … AppleWebKit/537.36 (KHTML, like Gecko) Chrome/…`；
-  **Go 硬编码 Firefox/148 UA** (client.go:304)。服务端不校验 UA 与 WS 握手成败无关，
-  但与 HTTP API 侧 UA 不一致时构成指纹矛盾（建议全链路统一）。
-- 无 `Sec-WebSocket-Protocol`、无 `Authorization` 头。
+- `Origin: https://m365.cloud.microsoft`（末尾スラッシュなし）— Go `NewClient()` と一致 ✓（`client.go:303`）
+- UA：キャプチャは Chrome 系 `Mozilla/5.0 … AppleWebKit/537.36 (KHTML, like Gecko) Chrome/…`。**Go は Firefox/148 UA をハードコード**（`client.go:304`）。サーバーは WS ハンドシェイク成否に UA を使っていないが、HTTP API 側の UA と不一致だと指紋矛盾になる（全経路での統一を推奨）。
+- `Sec-WebSocket-Protocol`・`Authorization` ヘッダーなし。
 
-### 1.3 未观察但 JS 支持的参数（Go 全部缺失）
+### 1.3 未観測だが JS がサポートするパラメータ（Go はすべて未実装）
 
-来自 BuildWSURL JS 源码（har1#17 pos≈8018–8700，见 §2）：
+`BuildWSURL` JS ソース（`har1#17` pos≒8018–8700、§2 参照）より：
 
-| 参数 | 触发条件 | 说明 |
+| パラメータ | 発動条件 | 説明 |
 |---|---|---|
-| `ClientRequestId=<id>` | 默认形态（非 reconnect） | 注意大小写是 **ClientRequestId**；reconnect 时才降级为小写 `clientrequestid` 并加发 chatsessionid |
-| `hostClientSessionContext=<ctx>` | host 提供 T | 宿主上下文透传 |
-| `developerMode=Basic` | developer flag h 开启 | 调试通道 |
-| `trafficType=<t>` | g 存在 | JS 里可见 `'test'` 值：`trafficType: R.enableSydneyTrafficTypeProp&&(0,o.C)()||(0,r.q)()?'test':void 0`（har1#97 pos≈157800） |
-| `gptId=<enc>` | E（当前选中 agent/gpt） | URL 编码后拼接 |
-| `X-TargetPartition=<p>` | fluxV4TargetPartition O | 分区路由 |
+| `ClientRequestId=<id>` | デフォルト形態（非 reconnect） | 大文字開始の **`ClientRequestId`** である点に注意。reconnect 時のみ小文字 `clientrequestid` に変わり `chatsessionid` を併送 |
+| `hostClientSessionContext=<ctx>` | ホストが `T` を提供 | ホストコンテキストの透過渡し |
+| `developerMode=Basic` | developer フラグ `h` が有効 | デバッグチャネル |
+| `trafficType=<t>` | `g` が存在 | JS に `'test'` 値あり：`trafficType: R.enableSydneyTrafficTypeProp&&(0,o.C)()||(0,r.q)()?'test':void 0`（`har1#97` pos≒157800） |
+| `gptId=<enc>` | `E`（選択中 agent / gpt） | URL エンコードして付与 |
+| `X-TargetPartition=<p>` | `fluxV4TargetPartition` `O` | パーティションルーティング |
 
 ---
 
-## 2. JS 源码还原：浏览器端 BuildWSURL
+## 2. JS ソース復元：ブラウザ側 `BuildWSURL`
 
-证据：har1#17（JS chunk，pos≈8018 起）。反混淆后的完整逻辑：
+証拠：`har1#17`（JS チャンク、pos≒8018 以降）。難読化解除後の完全ロジック：
 
 ```js
-// 输入解构: ring:n, urlOverride:o, objectId:s, tenantId:c, clientRequestId:l,
+// 入力分割代入: ring:n, urlOverride:o, objectId:s, tenantId:c, clientRequestId:l,
 //   trafficType:g, puid:b, sessionId:_, isInPrivateChat:v,
 //   isSydneyReconnectEnabled:x, isSydneyReconnectRoutingQueryParamEnabled:S,
 //   enableFluxV4StreamHub:C, enableFluxV4SkipConversationId:w,
 //   hostClientSessionContext:T, gptId:E, fluxV4FrontierEndpoint:D,
 //   fluxV4TargetPartition:O, fluxV4UseSvcStreamHub:k
 
-let j = base;                       // ring 表或 override
+let j = base;                       // ring テーブルまたは override
 if (D) j = D;                       // fluxV4FrontierEndpoint:
 //   j = 'https://substrate.office.com/m365copilotfrontier/streamhub'
 else if (k) j = n==='frontier'
 //   ? 'https://substrate.office.com/m365copilotfrontier/streamhub'
-//   : j.replace(/\/chathub$/i, '/StreamHub');      // ★ chathub→StreamHub 替换
+//   : j.replace(/\/chathub$/i, '/StreamHub');      // ★ chathub→StreamHub 置換
 
-j += '/' + (s || b || '') + '@' + (c ?? '') + '?';    // path: objectId 或 puid 兜底
+j += '/' + (s || b || '') + '@' + (c ?? '') + '?';    // path: objectId または puid フォールバック
 
 if (l) {
-  let e = 'ClientRequestId';                        // 默认参数名（大写驼峰）
-  if (x || C) {                                     // reconnect 或 FluxV4StreamHub
+  let e = 'ClientRequestId';                        // デフォルトパラメータ名（パスカルケース）
+  if (x || C) {                                     // reconnect または FluxV4StreamHub
     j += `chatsessionid=${l}&`;
     e = 'clientrequestid';
     if (S || C) j += `XRoutingParameterSessionKey=${l}&`;
@@ -120,30 +114,22 @@ if (l) {
 }
 if (T) j += `hostClientSessionContext=${T}&`;
 if (_) j += `X-SessionId=${_}&`;
-if (h) j += 'developerMode=Basic&';                 // developer flag
+if (h) j += 'developerMode=Basic&';                 // developer フラグ
 if (g) j += `trafficType=${g}&`;
-if (!(w && P) && f) j += `ConversationId=${f}&`;    // w&&P=StreamHub+skip flag 时省略
+if (!(w && P) && f) j += `ConversationId=${f}&`;    // w&&P=StreamHub+skip フラグ時は省略
 if (v) j += 'disableMemory=1&';                     // ★ v = isInPrivateChat
 if (E) j += `gptId=${encodeURIComponent(E)}&`;
 if (O) j += `X-TargetPartition=${O}&`;
 ```
 
-直接结论：
+直接的結論：
 
-- **[F1] `disableMemory=1` 的真实语义是"隐私聊天"**（变量名 `isInPrivateChat`）。
-  Go 的 `DisableMemory` 字段语义兼容，但如果产品上把"关闭记忆个性化"映射到它，
-  浏览器对应的是隐私窗口行为，两者在服务端可能有不同的计费/日志策略。
-- **[F2] 三连 `chatsessionid/clientrequestid/XRoutingParameterSessionKey` 是重连模式特征**。
-  抓包 13/13 全带 → 该租户 flight 下 `enableSydneyReconnect=true` 且
-  `enableSydneyReconnectRoutingQueryParam=true`。Go 恒发三连，与抓包一致 ✓；
-  若要伪装"普通首连"形态应只发 `ClientRequestId=`（大写）——目前无证据表明服务端区分。
-- **[F3] StreamHub 变体端点存在**：`/m365Copilot/Chathub` → `/m365Copilot/StreamHub`
-  （正则 `/\/chathub$/i` 替换），另有 frontier 专用
-  `https://substrate.office.com/m365copilotfrontier/streamhub`。这是 FluxV4 新流式架构的入口。
-  Go 目前写死 `wsBase = ".../Chathub"` (client.go:165)，未来 FluxV4 全量时需可切换。
-- **[F4] path 的 oid 可用 puid 兜底**：`(s || b || '')`。Go 只用 OID，若某账号无 OID 可用 puid。
+- **[F1] `disableMemory=1` の真の意味は「プライベートチャット」**（変数名 `isInPrivateChat`）。Go の `DisableMemory` フィールドと意味論的には互換だが、プロダクト上の「メモリパーソナライズ無効」とはサーバー側の課金／ログ方針が異なる可能性がある。
+- **[F2] 3 点セット `chatsessionid`/`clientrequestid`/`XRoutingParameterSessionKey` はリコネクトモードの特徴**。13/13 すべてに含まれており、対象テナントの flight で `enableSydneyReconnect=true` かつ `enableSydneyReconnectRoutingQueryParam=true` が有効。Go も常に 3 点セットを送信しており一致 ✓。なお「通常の初回接続」形態を模倣するなら大文字 `ClientRequestId=` のみ送る形になるが、サーバーが区別している証拠は現状ない。
+- **[F3] `StreamHub` 変種エンドポイントが存在**：`/m365Copilot/Chathub` → `/m365Copilot/StreamHub`（正規表現 `/\/chathub$/i` 置換）、さらに frontier 専用の `https://substrate.office.com/m365copilotfrontier/streamhub` がある。FluxV4 新ストリーミングアーキテクチャの入口であり、Go は現在 `wsBase = ".../Chathub"`（`client.go:165`）に固定しているため将来の FluxV4 全面展開に備え切替可能にすべき。
+- **[F4] パスの `oid` は `puid` でフォールバック可能**：`(s || b || '')`。Go は OID のみ使用しているが、OID 欠損アカウントでは puid を使える。
 
-相关旁证（重连机制 flag 家族，har1#4 pos≈1078259 / har1#89 pos≈42398）：
+関連傍証（リコネクト機構のフラグ群、`har1#4` pos≒1078259 / `har1#89` pos≒42398）：
 
 ```js
 { enableSydneyReconnect:P, disableTrouterStreaming:F,
@@ -154,12 +140,11 @@ if (O) j += `X-TargetPartition=${O}&`;
 
 ---
 
-## 3. variants 精确 diff（HAR vs Go）
+## 3. `variants` の厳密な diff（HAR vs Go）
 
-HAR variants（13 个升级中实测，len=2163，63 项）vs Go `variants` 常量
-(client.go:173，len=1705，51 项)：
+HAR 実測の `variants`（13 件のアップグレード、len=2,163、63 項目） vs Go `variants` 定数（`client.go:173`、len=1,705、51 項目）：
 
-**HAR 有而 Go 没有（16 项，建议全部补入）：**
+**HAR にあり Go にないもの（16 項目、すべて追加推奨）：**
 
 ```
 feature.EnableCodeInterpreterConversion
@@ -173,14 +158,14 @@ cdxgrounding_api_v2_rich_web_answers_reference_bottom_force
 cdxenablerenderforisocomp
 feature.EnableSkipRehydrationForSpeCIdImages
 feature.EnablePersonalization
-rich_responses                                  ← 注意：这同时出现在 optionsSets 里
+rich_responses                                  ← 注意：optionsSets にも同時に出現
 feature.EnableBase64DataInMessageAnnotations
 feature.EnableSkipEmittingMessageOnFlush
 feature.EnableRemoveEmptySourceAttributions
-agt_researcheragent_enableMemoryRead   ← 带 '-' 前缀（见下）
+agt_researcheragent_enableMemoryRead            ← '-' プレフィックス付き（後述）
 ```
 
-**Go 有而 HAR 没有（4 项，疑似已下线，建议移除或保留观察）：**
+**Go にあり HAR にないもの（4 項目、廃止の疑いがあるため削除または経過観察）：**
 
 ```
 feature.turnOnWorkTabRecommendation
@@ -189,41 +174,31 @@ feature.EnableCuaTakeControlApi
 feature.EnableConversationShareApisForMsa
 ```
 
-**负前缀开关语法**：13 个升级实际有两种 variants 串，唯一差别是一组 researcher 相关项翻转，
-其中一项以 `-agt_researcheragent_enableMemoryRead` 形式出现——
-**`-` 前缀表示显式关闭该 flight**。另一种形态还多出
-`feature.EnableResearchSteering / feature.EnableResearcherTodoListObserver /
-feature.EnableResearcherTodoObserverSlim / feature.EnableResearcherTodoSummarizerPacing`
-（同会话前后两次连接间被 ECS 热更）。Go 的常量字符串无法表达负开关与热更新。
+**負号プレフィックス構文**：13 件のアップグレードでは実際には 2 種類の `variants` 文字列が出現し、唯一の差は researcher 関連項目群の反転だった。そのうち 1 項目が `-agt_researcheragent_enableMemoryRead` となっており、**`-` プレフィックスが当該 flight の明示的無効化**を表す。もう一方のパターンには `feature.EnableResearchSteering` / `feature.EnableResearcherTodoListObserver` / `feature.EnableResearcherTodoObserverSlim` / `feature.EnableResearcherTodoSummarizerPacing` が追加されていた（同一セッションの前後接続間で ECS ホットアップデートされた）。Go の静的定数文字列では負スイッチやホットアップデートを表現できない。
 
-> 证据：`ws_upgrades.json` param_examples.variants；两组串分别来自
-> har1#364 等 12 个升级与其中 1 个升级（A/B 组 diff 见挖掘脚本输出）。
+> 証拠：`ws_upgrades.json` `param_examples.variants`。2 パターンは `har1#364` 等 12 件と残り 1 件から取得（A/B グループの diff は解析スクリプト出力参照）。
 
 ---
 
-## 4. SignalR 帧序列协议
+## 4. SignalR フレームシーケンスプロトコル
 
-一次完整对话连接（以 har4#4 为例，45 帧）的实际序列：
+1 回の完全な対話接続（`har4#4`、計 45 フレーム）の実測シーケンス：
 
 ```
 S→ {"protocol":"json","version":1}\x1e          (f0)
-R← {}\x1e                                        (f1, handshake ack)
-S→ {"type":6}\x1e                                (f2, 应答服务器 ping)
-S→ <chat type:4>\x1e<Metrics type:1>\x1e         (f3, ★两帧合并一次发送!)
-R← {"type":1,"target":"update",...} × N          (流式响应)
-S→ {"type":6}\x1e                                (按需心跳)
-S→ <第二 Metrics type:1>\x1e                     (f44, 响应结束后补报)
+R← {}\x1e                                        (f1, ハンドシェイク ACK)
+S→ {"type":6}\x1e                                (f2, サーバー ping 応答／初回 ping)
+S→ <chat type:4>\x1e<Metrics type:1>\x1e         (f3, ★ 2 フレームを結合して 1 回で送信！)
+R← {"type":1,"target":"update",...} × N          (ストリーミング応答)
+S→ {"type":6}\x1e                                (必要に応じたハートビート)
+S→ <第 2 Metrics type:1>\x1e                     (f44, 応答完了後に追送)
 ```
 
-### 4.1 [F5] chat + Metrics 合并帧
+### 4.1 [F5] `chat` ＋ `Metrics` 結合フレーム
 
-浏览器把 chat payload 和第一个 Metrics 帧用 `\x1e` 连接后**一次性 write**
-（har4#4 f3 数据 = chat JSON + `\x1e` + Metrics JSON + `\x1e`）。
-Go 分两次 `wsWrite` (client.go:509 与 metrics 在 chatPayload 尾部一起拼好——实际上 Go 已在
-同一个字符串里返回 chat+metrics 并一次写出 ✓)。核对 client.go:1455-1457：
-`return string(b1)+rs+string(b2)+rs` —— **一致 ✓**。
+ブラウザは chat ペイロードと第 1 Metrics フレームを `\x1e` で連結し**単一の write で送信**している（`har4#4` f3 ＝ chat JSON ＋ `\x1e` ＋ Metrics JSON ＋ `\x1e`）。Go 側も `client.go:1455-1457` で `return string(b1)+rs+string(b2)+rs` として 1 回の `wsWrite` で送信しており **一致 ✓**。
 
-### 4.2 [F6] 第一个 Metrics 帧的真实内容（Go 缺 RequestSent 且值为空）
+### 4.2 [F6] 第 1 `Metrics` フレームの実測内容（Go は `RequestSent` 欠落かつ空文字）
 
 ```json
 {"arguments":[{"Timestamps":{
@@ -231,17 +206,15 @@ Go 分两次 `wsWrite` (client.go:509 与 metrics 在 chatPayload 尾部一起�
   "UserInputStart":"2026-08-23T14:25:27.022Z",
   "ConnectionEstablished":"2026-08-23T14:25:29.071Z",
   "UserInputSubmit":"2026-08-23T14:25:36.673Z",
-  "RequestSent":"2026-08-23T14:25:37.590Z"     ← Go 没有此键
+  "RequestSent":"2026-08-23T14:25:37.590Z"     ← Go にはこのキーがない
 }}],"target":"Metrics","type":1}
 ```
 
-Go (client.go:1441-1454) 发送的 Timestamps 只有 4 键且全是空字符串 `""`。
-浏览器发真实 ISO 时间戳且多一个 `RequestSent`。
-空字符串 vs 真实时间戳是一个明显的非人类指纹。
+Go（`client.go:1441-1454`）が送信する `Timestamps` は 4 キーのみで値がすべて空文字列 `""`。ブラウザは実測 ISO タイムスタンプを送信し、`RequestSent` キーも多い。空文字 vs 実タイムスタンプは明白な非人間指紋となる。
 
-### 4.3 [F7] 第二个 Metrics 帧（Go 完全没有）
+### 4.3 [F7] 第 2 `Metrics` フレーム（Go は完全未実装）
 
-响应完成后浏览器补发遥测帧（har4#4 f44、har4#546 f6）：
+応答完了後、ブラウザは以下のテレメトリフレームを追送する（`har4#4` f44、`har4#546` f6）：
 
 ```json
 {"arguments":[{
@@ -262,183 +235,153 @@ Go (client.go:1441-1454) 发送的 Timestamps 只有 4 键且全是空字符串 
 }],"target":"Metrics","type":1}
 ```
 
-JS 侧开关名 `enableReceivedTokenMetricsInSydneyMetrics`（har1#97 pos≈157800）。
-该帧携带 token 到达间隔统计，是服务端质量分析输入；缺失不一定致命，
-但对"会话完整性画像"是一个可观测缺口。Go 已有全部原始时间戳（Timestamps struct），
-补发成本极低。
+JS 側フラグ名：`enableReceivedTokenMetricsInSydneyMetrics`（`har1#97` pos≒157800）。トークン到達間隔統計を運ぶサーバー品質分析用の入力であり、欠落しても致命的ではないが「セッション完全性プロファイル」の観点で観測可能な欠損となる。Go には既に全タイムスタンプがあるため追送コストは極めて低い。
 
-### 4.4 [F8] AttachToSession 重连帧（Go 未实现）
+### 4.4 [F8] `AttachToSession` 再接続フレーム（Go 未実装）
 
-har4#546 是一次断线重连（用户刷新页面后续接同一会话）：
+`har4#546` は切断後の再接続（ページリロード後に同一セッションを継続）：
 
 ```json
 {"arguments":["<REQ_ID_RECONNECT>"],
  "invocationId":"0","target":"AttachToSession","type":4}
 ```
 
-- 参数就是原连接的 `chatsessionid`；
-- WS URL 本身与常规升级完全相同（同样带三连 session 参数与 disableMemory）；
-- 之后不再发 target:chat，而是等服务端回放/继续 `update` 流；
-- 随后照常发第二个 Metrics 帧。
+- 引数は元の接続の `chatsessionid`。
+- WS URL 自体は通常のアップグレードと完全同一（3 点セッションパラメータと `disableMemory` も同様に付与）。
+- 以降は `target:chat` を送らず、サーバーからの `update` ストリーム再生／継続を待機する。
+- 完了後は通常通り第 2 `Metrics` フレームを送信。
 
-Go 有 `FeatureFlags.SydneyReconnect` 开关位 (client.go:213) 但没有任何实现消费它。
-实现 AttachToSession 后可以做：进程重启/网络闪断后接管仍在生成的响应。
+Go には `FeatureFlags.SydneyReconnect` スイッチ（`client.go:213`）が定義されているが未使用である。`AttachToSession` を実装すればプロセス再起動や瞬断後に生成中レスポンスを引き継げる。
 
-### 4.5 心跳
+### 4.5 ハートビート
 
-服务器 ping `{"type":6}\x1e` → 客户端立即回 `{"type":6}\x1e`。Go 一致 ✓ (client.go:716-718)。
+サーバー ping `{"type":6}\x1e` → クライアントが即座に `{"type":6}\x1e` を返送。Go と一致 ✓（`client.go:716-718`）。
 
 ---
 
-## 5. chatPayload 字段级对比
+## 5. `chatPayload` フィールドレベル比較
 
-基准样本：`chatpayload_har4.har_4_3.json`（完整 dump，12 个 chat payload 结构完全一致，
-仅 text/tone/sessionId 不同；har4#246 因长文本略大）。
+基準サンプル：`chatpayload_har4.har_4_3.json`（完全ダンプ。全 12 件の chat ペイロードは構造が完全一致しており、差異は `text`/`tone`/`sessionId` のみ。`har4#246` のみ長文のためサイズ大）。
 
-### 5.1 argument 层（arguments[0]）
+### 5.1 `argument` 層（`arguments[0]`）
 
-| 字段 | 浏览器值（har4#4） | Go chatPayload | 判定 |
+| フィールド | ブラウザ値 (`har4#4`) | Go `chatPayload` | 判定 |
 |---|---|---|---|
-| source | `"officeweb"` | 同 | ✓ |
-| clientCorrelationId | `<REQ_ID_1>`（=chatsessionid=requestId=traceId，**四值一体**） | `uuid.NewString()` 每次随机 (client.go:1389) | ✗ 见 F9 |
-| sessionId | `<SESSION_ID_B>`（=X-SessionId，带连字符） | req.SessionID | ✓（但生成策略见 F10） |
-| optionsSets | 33 项（见 §6.3） | 31+flag 项 | 内容基本一致，顺序不同 |
-| streamingMode | `"ConciseWithPadding"` | 同硬编码 | ✓（可选 ConciseV2，§6.2） |
-| options | `{}` | `{}` | ✓ |
-| **extraExtensionParameters** | `{}`（skills 场景注入 `enabled-skills`，见下） | **缺失** | ✗ F11 |
-| allowedMessageTypes | 30 项 | 30 项逐字一致 | ✓ |
-| sliceIds | `[]` | `[]` | ✓ |
-| threadLevelGptId | `{}` | `{}` | ✓ |
-| traceId | `<REQ_ID_1>`（=requestId 同值） | `uuid.NewString()` 独立随机 (client.go:1408) | ✗ F9 |
-| isStartOfSession | **`false`**（包括新对话第一条！12/12 样本均 false） | firstTurn（新会话=true）(client.go:1409) | ✗ F12 |
-| clientInfo | 9 键 | 9 键逐字一致 | ✓ |
-| message | 见 §5.2 | 见 §5.2 | 部分 |
-| plugins | `[{"Id":"BingWebSearch","Source":"BuiltIn"}]` 默认必带 | 无工具时 `[]` (tools.go:10-33) | ✗ F13 |
-| **isSbsSupported** | `true` | **缺失** | ✗ F11 |
-| tone | `"Magic"` 等 | req.Tone 默认 "magic" | ⚠ 大小写：浏览器 `Magic`，Go 默认 `magic` (client.go:164) |
-| **renderReferencesBehindEOS** | `true` | **缺失** | ✗ F11 |
-| **disconnectBehavior** | `"continue"` | **缺失** | ✗ F11 |
-| conversationId | **不存在** | 发送 (client.go:1407) | ✗ 冗余 F14 |
-| productThreadType | **不存在** | 发送 `"Office"` (client.go:1410) | ✗ 冗余 F14 |
-| toolChoice | **不存在**（即使带工具场景也未见于样本） | 恒发送（可能 null）(client.go:1428) | ✗ 冗余 F14 |
-| previousMessages / conversationSignature | 样本中未出现（多轮靠服务端会话状态） | 条件发送 | 中性保留 |
+| `source` | `"officeweb"` | 同 | ✓ |
+| `clientCorrelationId` | `<REQ_ID_1>`（=`chatsessionid`=`requestId`=`traceId`、**4 値一体**） | 毎回 `uuid.NewString()`（`client.go:1389`） | ✗ F9 参照 |
+| `sessionId` | `<SESSION_ID_B>`（=`X-SessionId`、ハイフンあり） | `req.SessionID` | ✓（生成方針は F10 参照） |
+| `optionsSets` | 33 項目（§6.3 参照） | 31＋フラグ項目 | 内容は概ね一致、順序が異なる |
+| `streamingMode` | `"ConciseWithPadding"` | 同じくハードコード | ✓（任意で `ConciseV2`、§6.2） |
+| `options` | `{}` | `{}` | ✓ |
+| **`extraExtensionParameters`** | `{}`（skills 利用時に `enabled-skills` を注入、後述） | **欠落** | ✗ F11 |
+| `allowedMessageTypes` | 30 項目 | 30 項目完全一致 | ✓ |
+| `sliceIds` | `[]` | `[]` | ✓ |
+| `threadLevelGptId` | `{}` | `{}` | ✓ |
+| `traceId` | `<REQ_ID_1>`（=`requestId` と同値） | 独立 `uuid.NewString()`（`client.go:1408`） | ✗ F9 |
+| `isStartOfSession` | **`false`**（新規会話の 1 発目も含め 12/12 すべて `false`） | `firstTurn`（新規時 `true`、`client.go:1409`） | ✗ F12 |
+| `clientInfo` | 9 キー | 9 キー完全一致 | ✓ |
+| `message` | §5.2 参照 | §5.2 参照 | 一部差異 |
+| `plugins` | デフォルト必須 `[{"Id":"BingWebSearch","Source":"BuiltIn"}]` | ツールなし時 `[]`（`tools.go:10-33`） | ✗ F13 |
+| **`isSbsSupported`** | `true` | **欠落** | ✗ F11 |
+| `tone` | `"Magic"` 等 | `req.Tone` デフォルト `"magic"` | ⚠ 大文字小文字：ブラウザは `Magic`、Go デフォルトは `magic`（`client.go:164`） |
+| **`renderReferencesBehindEOS`** | `true` | **欠落** | ✗ F11 |
+| **`disconnectBehavior`** | `"continue"` | **欠落** | ✗ F11 |
+| `conversationId` | **存在しない** | 送信している（`client.go:1407`） | ✗ 冗長 F14 |
+| `productThreadType` | **存在しない** | `"Office"` を送信（`client.go:1410`） | ✗ 冗長 F14 |
+| `toolChoice` | **存在しない**（ツールありでも未観測） | 常に送信（null の場合あり、`client.go:1428`） | ✗ 冗長 F14 |
+| `previousMessages` / `conversationSignature` | サンプル未出現（マルチターンはサーバー状態依存） | 条件付き送信 | 中立（維持） |
 
-### 5.2 message 层
+### 5.2 `message` 層
 
-| 字段 | 浏览器值 | Go | 判定 |
+| フィールド | ブラウザ値 | Go | 判定 |
 |---|---|---|---|
-| author/inputMethod/text/entityAnnotationTypes/requestId/locationInfo/locale/messageType/experienceType/adaptiveCards/clientPreferences/connectedFederatedConnections | 逐字对齐 | 同 | ✓ |
-| **clientInfo（内嵌副本）** | message 里再嵌一份与 argument 层相同的 clientInfo (dump L117-128) | **缺失** | ✗ F15 |
-| market | **不存在** | 恒发送 (client.go:1275) | ✗ 冗余 F14 |
-| requestId | `=chatsessionid 同值` | requestID（=chatsessionid ✓） | ✓ 值来源一致 |
-| locale | `"zh-cn"`（小写） | 默认 en-us | ⚠ 可配置即可 |
-| locationInfo | `{"timeZoneOffset":8,"timeZone":"Asia/Shanghai"}` | 默认 UTC/0 | ⚠ 建议跟随调用方 |
-| text 尾部 | 长文本样本身带 `<br aria-hidden="true">`（富文本编辑器残留，har4#246） | 无 | 忽略，勿模仿 |
+| `author`/`inputMethod`/`text`/`entityAnnotationTypes`/`requestId`/`locationInfo`/`locale`/`messageType`/`experienceType`/`adaptiveCards`/`clientPreferences`/`connectedFederatedConnections` | 完全一致 | 同 | ✓ |
+| **`clientInfo`（ネストコピー）** | `message` 内にも `argument` 層と同じ `clientInfo` を埋め込み（dump L117-128） | **欠落** | ✗ F15 |
+| `market` | **存在しない** | 常に送信（`client.go:1275`） | ✗ 冗長 F14 |
+| `requestId` | `chatsessionid` と同値 | `requestID`（=`chatsessionid` ✓） | ✓ 由来一致 |
+| `locale` | `"zh-cn"`（小文字） | デフォルト `en-us` | ⚠ 設定可能なら十分 |
+| `locationInfo` | `{"timeZoneOffset":8,"timeZone":"Asia/Shanghai"}` | デフォルト UTC/0 | ⚠ 呼び出し元準拠を推奨 |
+| `text` 末尾 | 長文サンプルに `<br aria-hidden="true">` が混入（リッチテキストエディタ由来、`har4#246`） | なし | 無視（模倣不要） |
 
-### 5.3 [F9] ID 体系：浏览器"四值一体"，Go "一值三随机"
+### 5.3 [F9] ID 体系：ブラウザは「4 値一体」、Go は「1 値＋3 ランダム」
 
-浏览器（har4 全部 7 连接）：
+ブラウザ（`har4` 全 7 接続）：
 
 ```
 chatsessionid = clientrequestid = XRoutingParameterSessionKey
               = message.requestId = arguments.traceId = arguments.clientCorrelationId
-              = <同一个 UUID>            （X-SessionId/sessionId/clientInfo.clientSessionId 为另一页面级常量）
+              = <同一 UUID>              （X-SessionId / sessionId / clientInfo.clientSessionId は別のページ単位定数）
 ```
 
-即：每条消息生成 1 个新 UUID（request 级），页面生命周期内 1 个固定 UUID（session 级）。
-traceId/clientCorrelationId 不是独立随机数，而是复用 request UUID。
+すなわち、メッセージごとに新 UUID 1 つ（リクエスト単位）、ページライフサイクルで固定 UUID 1 つ（セッション単位）を生成しており、`traceId`/`clientCorrelationId` は独立乱数ではなくリクエスト UUID を再利用している。
 
-Go 现状：requestID 用于 chatsessionid/clientrequestid/XRouting/message.requestId（✓ 对），
-但 traceId 与 clientCorrelationId 各自 `uuid.NewString()`（✗ 引入两个多余随机源）。
+Go の現状：`requestID` を `chatsessionid`/`clientrequestid`/`XRouting`/`message.requestId` に共用しているのは正しい（✓）が、`traceId` と `clientCorrelationId` を個別に `uuid.NewString()` しており不要な乱数源を 2 つ増やしている（✗）。
 
-旁证（SSR 状态里 clientCorrelationId 是持久字段）：
-har1#0 pos≈636351 `"clientCorrelationId":"<SESSION_ID_A_HEX>"` 与该页所有 WS 的
-chatsessionid 同值；har2#0 另一会话为 `"<CLIENT_CORRELATION_ID_HEX>"`（32 hex 无连字符也合法）。
+傍証（SSR 状態でも `clientCorrelationId` は永続フィールド）：`har1#0` pos≒636351 の `"clientCorrelationId":"<SESSION_ID_A_HEX>"` が同ページ全 WS の `chatsessionid` と一致しており、`har2#0` の別セッションでも 32 桁ハイフンなし hex が有効であることを確認。
 
-### 5.4 [F12] isStartOfSession 恒 false
+### 5.4 [F12] `isStartOfSession` は常に `false`
 
-12/12 个 chat payload 均 `"isStartOfSession":false`，包括每个对话的第一条消息
-（har1#364 是 conversation `<CONVERSATION_ID_A1>` 的首条、har4#4 是 `<CONVERSATION_ID_B>` 首条）。
-结合 §7（conversationId 客户端自造、无 CreateConversation 调用），说明 M365 Copilot 的
-Chathub 已不依赖该标志做会话初始化。Go 把新会话置 true 属于旧 Bing Chat 习惯，
-属于无证据冗余信号。
+12/12 件すべての chat ペイロードで `"isStartOfSession":false` だった（`har1#364` の `<CONVERSATION_ID_A1>` 初回、`har4#4` の `<CONVERSATION_ID_B>` 初回を含む）。§7（`conversationId` はクライアント生成で `CreateConversation` 未呼び出し）と合わせ、M365 Copilot ChatHub はセッション初期化にこのフラグを使っていないことが分かる。Go で初回ターンを `true` にしているのは旧 Bing Chat 時代の慣習であり根拠のない冗長シグナル。
 
-### 5.5 [F11] extraExtensionParameters 的注入语法
+### 5.5 [F11] `extraExtensionParameters` の注入構文
 
-默认 `{}`；当启用 agent skills 时（har1#22 pos≈251600）：
+デフォルト `{}`。agent skills 有効時（`har1#22` pos≒251600）：
 
 ```js
 extraExtensionParameters: b ? {...y, "enabled-skills":
     {enabledSkillIds: l, ...(c.length>0?{expSkillIds:c}:{})}} : y
-// 另有被剔除的 "prefetch-agent-skills" 键
+// ほかに除外された "prefetch-agent-skills" キーが存在
 ```
 
-配套 variants 联动：开启 skills 时追加
-`feature.EnableForceSbsShown, feature.EnableSkillExperiment`（har1#22 pos≈251600 Xe 数组）。
-Go 如需支持 agent/skills 场景，这是准确的字段形状。
+連動する `variants`：skills 有効時は `feature.EnableForceSbsShown, feature.EnableSkillExperiment` を追加（`har1#22` pos≒251600 `Xe` 配列）。Go で agent/skills に対応する場合の正確な構造となる。
 
-### 5.6 [F13] plugins 默认值
+### 5.6 [F13] `plugins` のデフォルト値
 
-浏览器无第三方工具时仍发 `[{"Id":"BingWebSearch","Source":"BuiltIn"}]`
-（12/12 样本；SSR 历史记录里每个会话也存 `plugins:[{id:"BingWebSearch",source:"BuiltIn"}]`，
-har1#0 pos≈571460）。Go 无工具时发 `[]`。空数组可能让服务端走"无搜索工具"分支，
-影响联网能力与响应形态。
+ブラウザはサードパーティツールなしでも常に `[{"Id":"BingWebSearch","Source":"BuiltIn"}]` を送信する（12/12 サンプル。SSR 履歴にも同様に保存、`har1#0` pos≒571460）。Go はツールなし時に `[]` を送っており、空配列だとサーバーが「検索ツールなし」分岐に入り Web 検索能力や応答形態に影響する恐れがある。
 
 ---
 
-## 6. tone / streamingMode / optionsSets
+## 6. `tone` / `streamingMode` / `optionsSets`
 
-### 6.1 [F16] tone 完整枚举（模型选择菜单 SSR dump，har1#0）
+### 6.1 [F16] `tone` 完全列挙（モデル選択メニュー SSR ダンプ、`har1#0`）
 
 ```
-Magic               自动        —— section 1（默认，实测 10/12 样本）
-Chat                快速答复     —— section 1
-Reasoning           深度思考     —— section 1
+Magic               自動          —— section 1（デフォルト、実測 10/12 サンプル）
+Chat                クイック応答   —— section 1
+Reasoning           深い思考      —— section 1
 ── OpenAI group ──
 Gpt_5_6_Reasoning   GPT 5.6 Think deeper (shortTitle: GPT 5.6 Think)
-Gpt_5_5_Chat        GPT 5.5 快速响应   (shortTitle: GPT 5.5 快速)
+Gpt_5_5_Chat        GPT 5.5 クイック応答 (shortTitle: GPT 5.5 高速)
 ```
 
-实测 payload 中出现过：`Magic`（10 次）、`Gpt_5_6_Reasoning`（har1#590）、
-`Gpt_5_5_Chat`（har1#789）。历史会话存储里大量 `"tone":"Gpt_5_6_Reasoning"`
-（har1#0/#283 conversationPageHistoryList）。
-**Go defaultTone=`"magic"` 小写** (client.go:164)——所有观测样本均为 `Magic` 首字母大写；
-虽然服务端大概率大小写不敏感（Go 用 magic 显然能工作），但要最大化相似性应改 `Magic`。
+実測ペイロード出現値：`Magic`（10 回）、`Gpt_5_6_Reasoning`（`har1#590`）、`Gpt_5_5_Chat`（`har1#789`）。会話履歴ストアにも `"tone":"Gpt_5_6_Reasoning"` が多数保存されている（`har1#0/#283` `conversationPageHistoryList`）。
+**Go の `defaultTone="magic"`（小文字、`client.go:164`）** に対し、実測はすべて先頭大文字の `Magic`。サーバー側はおそらく大文字小文字を区別しないが、類似度最大化のため `Magic` へ変更すべき。
 
-### 6.2 [F17] streamingMode 由 flight 决定
+### 6.2 [F17] `streamingMode` は flight で決定
 
 ```js
 streamingMode: Y.enableConciseV2 ? 'ConciseV2' : 'ConciseWithPadding'
-// 枚举: Full | Concise | ConciseWithPadding | None   (har1#431 pos≈2288)
+// 列挙: Full | Concise | ConciseWithPadding | None   (har1#431 pos≒2288)
 ```
-（har1#89 pos≈36205、har1#97 pos≈157845、har3#163 pos≈36361 三处一致）
-Go 硬编码 ConciseWithPadding 与本次抓包一致 ✓；`ConciseV2` 是灰度中的新值，
-可作为 fallback 尝试项。
+（`har1#89` pos≒36205、`har1#97` pos≒157845、`har3#163` pos≒36361 の 3 箇所で一致）
+Go のハードコード `ConciseWithPadding` は今回キャプチャと一致 ✓。`ConciseV2` は段階展開中の新値であり、フォールバック候補になり得る。
 
-### 6.3 [F18] optionsSets 组装机制与顺序
+### 6.3 [F18] `optionsSets` の組み立て機構と順序
 
-JS：`optionsSets: [...ECS下发串.split(','), ...本地配置数组]`（har1#4 pos≈524543），
-即服务端 flight 配置在前、客户端静态列表在后。
+JS：`optionsSets: [...ECS配布文字列.split(','), ...ローカル静的配列]`（`har1#4` pos≒524543）――サーバー flight 設定が先、クライアント静的リストが後。
 
-浏览器最终串（har4#4 dump L7-41，33 项）与 Go 列表的差异：
-- 内容集合一致（当 MemoryV2=true 时）；
-- **顺序不同**：浏览器把 `update_memory_plugin, add_custom_instructions` 插在
-  `cwc_fileupload_odb` 之后、`cwc_flux_v3` 之前（第 22-23 位）；Go append 到尾部
-  (client.go:1361-1363)。数组比较型风控会看出顺序差异；
-- Go MemoryV2=false 时会比浏览器少两项（浏览器抓包账号记忆功能开启）。
+ブラウザ最終配列（`har4#4` ダンプ L7-41、33 項目）と Go リストの差：
+- 要素集合は一致（`MemoryV2=true` 時）。
+- **順序が異なる**：ブラウザは `update_memory_plugin, add_custom_instructions` を `cwc_fileupload_odb` の直後・`cwc_flux_v3` の直前（22〜23 番目）に挿入しているが、Go は末尾に append している（`client.go:1361-1363`）。配列比較型の検知で順序差が見抜かれ得る。
+- Go で `MemoryV2=false` の場合はブラウザより 2 項目少なくなる（キャプチャアカウントはメモリ有効）。
 
 ---
 
-## 7. CreateConversation 与 conversationId 来源
+## 7. `CreateConversation` と `conversationId` の由来
 
-- **6 个 HAR、覆盖多次新建对话，零次 `/m365Copilot/CreateConversation` 调用**
-  （全量扫描 method+url，脚本 conv_api.py 输出为空）。
-- 结合 BuildWSURL JS 中 `enableSetConversationIdFromClient` 开关（har1#89 pos≈40199）
-  与 WS URL/query 直接携带客户端自造 ConversationId，可证实：
-  **客户端本地 `crypto.randomUUID()` 造 conversationId 直连 WS 是受支持的主路径**。
-  Go 的 `req.ConversationID == "" → uuid.NewString()` (client.go:369-372) 与浏览器一致 ✓。
-- CreateConversation REST API 确实存在（JS har1#144 pos≈20920），
-  body 形状如下，供未来需要"服务端命名线程/转移会话"时使用：
+- **6 件の HAR・複数回の新規会話作成において、`/m365Copilot/CreateConversation` の呼び出しはゼロ回**（全 method+url スキャンで空）。
+- `BuildWSURL` JS の `enableSetConversationIdFromClient` スイッチ（`har1#89` pos≒40199）および WS URL クエリにクライアント生成の `ConversationId` を直接渡している事実から、**クライアントローカルの `crypto.randomUUID()` で `conversationId` を生成して直接 WS 接続するのが公式の主経路**であることが確認された。Go の `req.ConversationID == "" → uuid.NewString()`（`client.go:369-372`）はブラウザと一致 ✓。
+- `CreateConversation` REST API 自体は存在する（JS `har1#144` pos≒20920）。将来「サーバー側でのスレッド命名／セッション移行」が必要になった際のボディ形式は以下の通り：
 
 ```js
 body = { source: t, productThreadType: f(t), threadType: 'bizchat',
@@ -447,44 +390,37 @@ body = { source: t, productThreadType: f(t), threadType: 'bizchat',
 url  = <avalon endpoint> + '/m365Copilot/...' + '?variants=' + w   // POST
 ```
 
-注意：`productThreadType` 只在这个 REST body 里出现，**不在 chatPayload 里**——
-进一步证明 Go 往 chatPayload 塞 `productThreadType` 是多余项（F14）。
+注目点：`productThreadType` はこの REST ボディにのみ出現し **`chatPayload` には登場しない**――Go が `chatPayload` へ `productThreadType` を入れているのが冗長であることの裏付け（F14）。
 
-- 多轮行为：浏览器同一对话跨消息复用 ConversationId（har4 七连一对话），
-  每条消息新开一条 WS 连接（无跨消息连接复用）。Go 的连接池会把连接放回池中给
-  下一条消息用——服务端允许（项目已验证可用），但这与浏览器形态不同，
-  属于已知的性能/隐蔽性权衡，无需改动，记录在案。
+- マルチターン挙動：ブラウザは同一会話で `ConversationId` を再利用しつつメッセージごとに新規 WS を開く（接続再利用なし）。Go のコネクションプールによる再利用はサーバー側で許容されており（実動確認済み）、性能と擬似度の既知のトレードオフとして記録にとどめる。
 
 ---
 
-## 8. UploadFile 上传协议补充
+## 8. `UploadFile` アップロードプロトコル補足
 
-JS 源码（har1#22 pos≈161441）显示浏览器的 FormData 版本：
+JS ソース（`har1#22` pos≒161441）にあるブラウザの `FormData` 版：
 
 ```js
 d.append('scenario','UploadImage'); d.append('conversationId',t);
 d.append('FileBase64',e); d.append('optionsSets','cwcgptvsan');
-// 条件追加：
+// 条件付き追加：
 c && FileName=l, optionsSets+='flux_v3_image_normalize_file_name'
 s && optionsSets+='flux_v3_gptv_enable_upload_multi_image_in_turn'
 o && optionsSets+='flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch'
-n && optionsSets+='gptvpng2048'      ← PNG 专用!
-r && optionsSets+='gptvnorm2048'     ← 其他格式
+n && optionsSets+='gptvpng2048'      ← PNG 専用！
+r && optionsSets+='gptvnorm2048'     ← その他形式
 i && …
 ```
 
-Go (client.go:1153-1166) 用 x-www-form-urlencoded（项目实测 multipart 被 400 拒绝，
-JS FormData 形态反而不可用——已由 live 验证注释记录），发
-`cwcgptvsan + flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch` 两项，实测成功 ✓。
-可借鉴的点：**PNG 文件追加 `gptvpng2048`** 可能改善 PNG 的预处理路径（未验证，低风险实验项）。
+Go（`client.go:1153-1166`）は `x-www-form-urlencoded` を採用しており（実測で multipart が 400 で拒否された旨の検証コメントあり）、`cwcgptvsan` ＋ `flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch` の 2 項目で成功している ✓。参考点として、**PNG 画像に `gptvpng2048` を追加**すると PNG の前処理経路が改善する可能性がある（未検証・低リスク実験項目）。
 
 ---
 
-## 9. Go 改动建议汇总
+## 9. Go 改修提案まとめ
 
-按优先级排序；P0=高价值低风险，P2=实验性。
+優先度順（P0＝高価値・低リスク、P2＝実験的）。
 
-### P0-1 [F9] traceId/clientCorrelationId 复用 requestID
+### P0-1 [F9] `traceId`/`clientCorrelationId` で `requestID` を再利用
 
 ```go
 // client.go chatPayload()
@@ -495,7 +431,7 @@ JS FormData 形态反而不可用——已由 live 验证注释记录），发
 + "traceId": requestID,
 ```
 
-### P0-2 [F11/F14] argument 层字段增删
+### P0-2 [F11/F14] `argument` 層フィールドの追加・削除
 
 ```go
 chat := map[string]any{"arguments": []any{map[string]any{
@@ -504,33 +440,33 @@ chat := map[string]any{"arguments": []any{map[string]any{
 +   "isSbsSupported": true,
 +   "renderReferencesBehindEOS": true,
 +   "disconnectBehavior": "continue",
--   "conversationId": req.ConversationID,   // 仅保留在 WS URL query
--   "productThreadType": "Office",          // 浏览器从不在此发送
+-   "conversationId": req.ConversationID,   // WS URL クエリのみに残す
+-   "productThreadType": "Office",          // ブラウザはここでは決して送らない
     ...
--   "toolChoice": req.ToolChoice,           // 仅在有工具时加入，否则整个键不发
+-   "toolChoice": req.ToolChoice,           // ツール指定時のみ付与し、それ以外はキー自体を省く
 }}}
 ```
 
-### P0-3 [F14/F15] message 层增删
+### P0-3 [F14/F15] `message` 層の追加・削除
 
 ```go
 message := map[string]any{
     ...
--   "market": market,          // 浏览器 message 层无 market（locale 足够）
-+   "clientInfo": clientInfo,  // 复用 argument 层同一个 map（内嵌副本）
+-   "market": market,          // ブラウザの message 層に market なし（locale のみ）
++   "clientInfo": clientInfo,  // argument 層と同一マップを再利用（ネストコピー）
 }
 ```
 
-### P0-4 [F12] isStartOfSession 恒 false
+### P0-4 [F12] `isStartOfSession` を常に `false`
 
 ```go
 - "isStartOfSession": firstTurn,
 + _ = firstTurn
-+ "isStartOfSession": false,   // 12/12 HAR 样本恒 false
++ "isStartOfSession": false,   // 12/12 HAR サンプルで常に false
 ```
-（保守方案：加 FeatureFlags 开关默认 false。）
+（慎重に進める場合は `FeatureFlags` スイッチを設けデフォルト `false` にする。）
 
-### P0-5 [F13] plugins 默认带 BingWebSearch
+### P0-5 [F13] `plugins` デフォルトに `BingWebSearch` を含める
 
 ```go
 func clientPlugins(tools []Tool, mcpServerURL string) []any {
@@ -541,61 +477,53 @@ func clientPlugins(tools []Tool, mcpServerURL string) []any {
 }
 ```
 
-### P0-6 [F6] Metrics 时间戳填真值 + RequestSent
+### P0-6 [F6] `Metrics` タイムスタンプに実測値＋`RequestSent` を設定
 
 ```go
-now := time.Now().UTC().Format(time.RFC3339Nano)  // 各阶段取真实时刻
+now := time.Now().UTC().Format(time.RFC3339Nano)  // 各フェーズで実時刻を取得
 metrics := map[string]any{"arguments": []any{map[string]any{
     "Timestamps": map[string]string{
         "ConnectionStart": connStart, "ConnectionEstablished": connEstab,
         "UserInputStart": userInputStart, "UserInputSubmit": submitAt,
-        "RequestSent": sentAt,            // 新增键
+        "RequestSent": sentAt,            // 新規追加キー
     },
 }}, "target": "Metrics", "type": 1}
 ```
 
-### P1-7 [F18] optionsSets 顺序对齐 + tone 大小写
+### P1-7 [F18] `optionsSets` 順序合わせ ＋ `tone` 大文字化
 
 ```go
 - defaultTone = "magic"
 + defaultTone = "Magic"
-// update_memory_plugin/add_custom_instructions 移到 cwc_fileupload_odb 之后：
+// update_memory_plugin/add_custom_instructions を cwc_fileupload_odb の直後へ移動：
 ..., "cwc_fileupload_odb",
-+ "update_memory_plugin", "add_custom_instructions",   // 按 MemoryV2 flag
-"cwc_flux_v3", ...   // 删除尾部 append 分支
++ "update_memory_plugin", "add_custom_instructions",   // MemoryV2 フラグ連動
+"cwc_flux_v3", ...   // 末尾 append 分岐を削除
 ```
 
-### P1-8 [§3] variants 常量更新
+### P1-8 [§3] `variants` 定数の更新
 
-+16 项（含 `rich_responses`、`feature.EnablePersonalization`、
-`feature.EnableBase64DataInMessageAnnotations` 等）、−4 项（WorkTab/CuaTakeControl/
-ShareApisForMsa/turnOffWorkTabUpsellFromClient）。直接替换 client.go:173 字符串。
-如需表达负开关：`"-agt_researcheragent_enableMemoryRead"`。
++16 項目（`rich_responses`、`feature.EnablePersonalization`、`feature.EnableBase64DataInMessageAnnotations` 等）、−4 項目（WorkTab / CuaTakeControl / ShareApisForMsa / turnOffWorkTabUpsellFromClient）。`client.go:173` の文字列を置換する。負スイッチ表現が必要な場合は `"-agt_researcheragent_enableMemoryRead"` を使用。
 
-### P1-9 [F7] 响应结束补发第二 Metrics 帧
+### P1-9 [F7] 応答終了時に第 2 `Metrics` フレームを追送
 
-在收到 type:3 completion 后、return 前（或 goroutine 异步）发送：
-Timestamps 8 键（复用 ts struct 扩展 FirstServiceResponseRendered/FirstTokenRendered/
-SuggestionsRendered/SuggestionsReceived）+ ReceivedTokenMetrics
-（TokenCount=len(deltas)、CharCount=len(text)、TimeBetweenTokens 可由 delta 到达时刻算出，
-AverageChunkSize/BurstRate/StallRate 公式从样本反推）。
+`type:3` completion 受信後、return 前（または非同期 goroutine）で送信：`Timestamps` 8 キー（既存 `ts` 構造体に `FirstServiceResponseRendered`/`FirstTokenRendered`/`SuggestionsRendered`/`SuggestionsReceived` を拡張）＋ `ReceivedTokenMetrics`（`TokenCount=len(deltas)`、`CharCount=len(text)`、`TimeBetweenTokens` は delta 到着時刻から算出、`AverageChunkSize`/`BurstRate`/`StallRate` はサンプルから逆算）。
 
-### P1-10 [F5] UA 统一
+### P1-10 [F5] UA の統一
 
-`NewClient()` 的 Firefox UA 与抓包 Chrome UA 不一致；建议改为与 HTTP 侧相同的现代
-Chrome UA，或从环境读取，保证 WS 与 REST 指纹一致。
+`NewClient()` の Firefox UA はキャプチャの Chrome UA と不一致。HTTP 側と同じモダン Chrome UA へ統一するか環境変数化し、WS と REST の指紋を揃える。
 
-### P2-11 [F8] AttachToSession 实现（SydneyReconnect 落地）
+### P2-11 [F8] `AttachToSession` 実装（`SydneyReconnect` の実体化）
 
 ```go
-if reuseSession {   // 断线重连：沿用上次 chatsessionid
+if reuseSession {   // 切断再接続：前回の chatsessionid を継続使用
     payload = `{"arguments":["` + prevChatSessionID + `"],"invocationId":"0",
                "target":"AttachToSession","type":4}` + rs
-    wsWrite(payload)   // 之后直接进入读循环等待 update 回放
+    wsWrite(payload)   // 以降はそのまま読み取りループで update 再生を待機
 }
 ```
 
-### P2-12 [F3] StreamHub 端点预留
+### P2-12 [F3] `StreamHub` エンドポイントの予約
 
 ```go
 var wsBase = "wss://substrate.office.com/m365Copilot/Chathub"
@@ -603,61 +531,61 @@ var wsBase = "wss://substrate.office.com/m365Copilot/Chathub"
 // frontier  → "wss://substrate.office.com/m365copilotfrontier/streamhub"
 ```
 
-### P2-13 [F11] skills 注入（agent 场景）
+### P2-13 [F11] skills 注入（agent シナリオ）
 
 ```go
 eep := map[string]any{}
 if len(enabledSkills) > 0 {
     eep["enabled-skills"] = map[string]any{"enabledSkillIds": enabledSkills}
 }
-// 同时 variants 追加 feature.EnableForceSbsShown, feature.EnableSkillExperiment
+// 同時に variants へ feature.EnableForceSbsShown, feature.EnableSkillExperiment を追加
 ```
 
 ---
 
-## 10. 附录：证据索引
+## 10. 付録：証拠インデックス
 
-| # | 结论 | 证据位置 |
-|---|---|---|
-| 参数表 13 样本 | ws_upgrades.json（挖掘产物） |
-| BuildWSURL JS | har1.har entry#17 pos≈8018-8700 |
-| chat payload 完整 dump | chatpayload_har1.har_364_3.json 等 12 份（挖掘产物） |
-| chat+Metrics 合并帧 / 双 Metrics | har4.har entry#4 `_webSocketMessages` f3/f44 |
-| AttachToSession | har4.har entry#546 f3 |
-| Trouter v4 认证层 | har1.har entry#263（user.authenticate/trouter.connected） |
-| Designer RealTimeChannel | har4.har entry#477/#530（protobuf+bearer，非 Chathub） |
-| streamingMode flag | har1#89 pos≈36205；har1#97 pos≈157845；har3#163 pos≈36361 |
-| 枚举 StreamingMode | har1#431 pos≈2288 |
-| extraExtensionParameters skills | har1#22 pos≈251600-252124 |
-| sydney 配置上下文默认值 | har1#4 pos≈1076892-1078307；har2#4 pos≈1136701 |
-| renderReferencesBehindEOS/isSbsSupported flag | har1#89 pos≈40199-40331；har1#97 pos≈159455-159587 |
-| productThreadType/CreateConversation | har1#144 pos≈20920 |
-| UpdateConversation(isStartOfSession:false) | har1#381 pos≈109849；har1#470 pos≈81322 |
-| UploadFile FormData/optionsSets 分支 | har1#22 pos≈161441-161508 |
-| tone 菜单 SSR | har1#0 availableModelSelectionOptions（pos≈550761 起） |
-| clientCorrelationId 页面级常量 | har1#0 pos≈636351；har1#866 pos≈31854；har2#0 pos≈349127 |
-| SignalR 库（invocationId 机制） | har1#85（@microsoft/signalr 完整源码） |
-| variants A/B 两组 diff | 挖掘脚本 variants_diff.py 输出 |
-| trafficType/mocksydney/debug flags | har1#97 pos≈157800-157900 |
+| 結論 | 証拠箇所 |
+|---|---|
+| パラメータ表 13 サンプル | `ws_upgrades.json`（解析成果物） |
+| `BuildWSURL` JS | `har1.har` entry#17 pos≒8018-8700 |
+| chat ペイロード完全ダンプ | `chatpayload_har1.har_364_3.json` 等 12 件（解析成果物） |
+| chat+Metrics 結合フレーム／二重 Metrics | `har4.har` entry#4 `_webSocketMessages` f3/f44 |
+| `AttachToSession` | `har4.har` entry#546 f3 |
+| Trouter v4 認証層 | `har1.har` entry#263（`user.authenticate`/`trouter.connected`） |
+| Designer `RealTimeChannel` | `har4.har` entry#477/#530（protobuf+bearer、非 ChatHub） |
+| `streamingMode` フラグ | `har1#89` pos≒36205、`har1#97` pos≒157845、`har3#163` pos≒36361 |
+| 列挙 `StreamingMode` | `har1#431` pos≒2288 |
+| `extraExtensionParameters` skills | `har1#22` pos≒251600-252124 |
+| sydney 設定コンテキスト初期値 | `har1#4` pos≒1076892-1078307、`har2#4` pos≒1136701 |
+| `renderReferencesBehindEOS`/`isSbsSupported` フラグ | `har1#89` pos≒40199-40331、`har1#97` pos≒159455-159587 |
+| `productThreadType`/`CreateConversation` | `har1#144` pos≒20920 |
+| `UpdateConversation`(`isStartOfSession:false`) | `har1#381` pos≒109849、`har1#470` pos≒81322 |
+| `UploadFile` FormData/`optionsSets` 分岐 | `har1#22` pos≒161441-161508 |
+| `tone` メニュー SSR | `har1#0` `availableModelSelectionOptions`（pos≒550761 以降） |
+| `clientCorrelationId` ページ単位定数 | `har1#0` pos≒636351、`har1#866` pos≒31854、`har2#0` pos≒349127 |
+| SignalR ライブラリ（`invocationId` 機構） | `har1#85`（`@microsoft/signalr` 完全ソース） |
+| `variants` A/B 2 グループ diff | 解析スクリプト `variants_diff.py` 出力 |
+| `trafficType`/`mocksydney`/debug フラグ | `har1#97` pos≒157800-157900 |
 
-*生成于 2026-08-25 HAR 深度挖掘任务；分析脚本存档于临时工作目录（未入库）。*
+*2026-08-25 HAR 詳細解析タスクにて作成。解析スクリプトは一時作業ディレクトリに保管（リポジトリ未登録）。*
 
 ---
 
-## 落地清单
+## 実装チェックリスト
 
-> 本报告的 Go 改动建议汇总（优先级 P0 > P1 > P2），详细依据见上文 §9。
+> 本レポートの Go 改修提案まとめ（優先度 P0 > P1 > P2）。詳細は §9 参照。
 
-- [ ] **P0 [F9]** traceId/clientCorrelationId 复用 requestID，消除两个多余随机源（client.go:1389/:1408）
-- [ ] **P0 [F11/F14]** argument 层增删：补 extraExtensionParameters/isSbsSupported/renderReferencesBehindEOS/disconnectBehavior；删 conversationId/productThreadType/toolChoice
-- [ ] **P0 [F14/F15]** message 层增删：删 market；补 clientInfo 内嵌副本
-- [ ] **P0 [F12]** isStartOfSession 恒 false（12/12 样本），移除 firstTurn 分支
-- [ ] **P0 [F13]** plugins 默认带 `[{"Id":"BingWebSearch","Source":"BuiltIn"}]`
-- [ ] **P0 [F6]** Metrics 帧时间戳填真实 ISO 时刻，新增 RequestSent 键
-- [ ] **P1 [F18/F16]** optionsSets 顺序对齐（update_memory_plugin/add_custom_instructions 移到 cwc_fileupload_odb 之后）；defaultTone 改 `"Magic"`
-- [ ] **P1 [§3]** variants 常量更新：+16 项 / −4 项，支持 `-` 前缀负开关语法
-- [ ] **P1 [F7]** 响应结束补发第二个 Metrics 帧（Timestamps 8 键 + ReceivedTokenMetrics）
-- [ ] **P1 [§1.2]** UA 全链路统一为现代 Chrome UA（WS 与 REST 一致）
-- [ ] **P2 [F8]** 实现 AttachToSession 断线重连帧（消费 FeatureFlags.SydneyReconnect）
-- [ ] **P2 [F3]** StreamHub 端点预留开关（Chathub→StreamHub / frontier streamhub）
-- [ ] **P2 [F11]** agent skills 场景注入 extraExtensionParameters["enabled-skills"]
+- [ ] **P0 [F9]** `traceId`/`clientCorrelationId` で `requestID` を再利用し、余分な乱数源 2 箇所を排除（`client.go:1389/:1408`）
+- [ ] **P0 [F11/F14]** `argument` 層の増減：`extraExtensionParameters`/`isSbsSupported`/`renderReferencesBehindEOS`/`disconnectBehavior` を追加、`conversationId`/`productThreadType`/`toolChoice` を削除
+- [ ] **P0 [F14/F15]** `message` 層の増減：`market` を削除、`clientInfo` ネストコピーを追加
+- [ ] **P0 [F12]** `isStartOfSession` を常に `false`（12/12 サンプル）、`firstTurn` 分岐を削除
+- [ ] **P0 [F13]** `plugins` デフォルトに `[{"Id":"BingWebSearch","Source":"BuiltIn"}]` を設定
+- [ ] **P0 [F6]** `Metrics` フレームのタイムスタンプに実 ISO 時刻を設定し、`RequestSent` キーを追加
+- [ ] **P1 [F18/F16]** `optionsSets` 順序を整合（`update_memory_plugin`/`add_custom_instructions` を `cwc_fileupload_odb` 直後へ移動）、`defaultTone` を `"Magic"` へ変更
+- [ ] **P1 [§3]** `variants` 定数を更新（+16 項目 / −4 項目、`-` プレフィックス負スイッチ構文対応）
+- [ ] **P1 [F7]** 応答終了時に第 2 `Metrics` フレームを追送（`Timestamps` 8 キー ＋ `ReceivedTokenMetrics`）
+- [ ] **P1 [§1.2]** 全経路の UA をモダン Chrome UA へ統一（WS と REST を整合）
+- [ ] **P2 [F8]** `AttachToSession` 切断再接続フレームを実装（`FeatureFlags.SydneyReconnect` を消費）
+- [ ] **P2 [F3]** `StreamHub` エンドポイント切替スイッチを予約（`Chathub`→`StreamHub` / frontier `streamhub`）
+- [ ] **P2 [F11]** agent skills シナリオ向けに `extraExtensionParameters["enabled-skills"]` 注入を実装

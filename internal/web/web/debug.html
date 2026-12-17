@@ -31,32 +31,34 @@ function esc(x){return String(x??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;
 
 // Lightweight i18n: follows the same `m365_locale` choice made in the main console
 // (Settings > Language / the login-screen language switcher). Defaults to zh-CN.
-const locale=localStorage.getItem('m365_locale')==='en'?'en':'zh-CN';
+const savedLocale=localStorage.getItem('m365_locale');
+const locale=(savedLocale==='en'||savedLocale==='zh-CN'||savedLocale==='ja')?savedLocale:'ja';
 const L={
-  title:{en:'M365 Copilot2API · Debug log',zhCN:'M365 Copilot2API · 调试日志'},
-  h1:{en:'Debug log',zhCN:'调试日志'},
-  intro:{en:"Logs client requests, upstream summaries, and the gateway's final response. Token counts are estimates.",zhCN:'记录客户端请求、上游摘要与网关最终响应。token 为估算值。'},
-  requests:{en:'Requests',zhCN:'请求数'},
-  inputTokens:{en:'Input tokens',zhCN:'输入 token'},
-  outputTokens:{en:'Output tokens',zhCN:'输出 token'},
-  cacheHits:{en:'Cache hits',zhCN:'缓存命中'},
-  time:{en:'Time',zhCN:'时间'},
-  path:{en:'Path',zhCN:'路径'},
-  status:{en:'Status',zhCN:'状态'},
-  duration:{en:'Duration',zhCN:'耗时'},
-  input:{en:'Input',zhCN:'输入'},
-  output:{en:'Output',zhCN:'输出'},
-  cache:{en:'Cache',zhCN:'缓存'},
-  backToList:{en:'Back to list',zhCN:'返回列表'},
-  whatClientSent:{en:'What the client sent',zhCN:'客户端发送的信息'},
-  whatUpstreamReturned:{en:'What upstream returned',zhCN:'上游返回的信息'},
-  whatGatewayProcessed:{en:'What the gateway processed',zhCN:'网关处理后的信息'},
-  hit:{en:'Hit',zhCN:'命中'},
-  noRecords:{en:'No records yet',zhCN:'暂无记录'},
-  none:{en:'(none)',zhCN:'(无)'}
+  title:{en:'M365 Copilot2API · Debug log',ja:'M365 Copilot2API · デバッグログ',zhCN:'M365 Copilot2API · 调试日志'},
+  h1:{en:'Debug log',ja:'デバッグログ',zhCN:'调试日志'},
+  intro:{en:"Logs client requests, upstream summaries, and the gateway's final response. Token counts are estimates.",ja:'クライアントからのリクエスト、上流のサマリー、ゲートウェイの最終レスポンスを記録します。トークン数は概算値です。',zhCN:'记录客户端请求、上游摘要与网关最终响应。token 为估算值。'},
+  requests:{en:'Requests',ja:'リクエスト数',zhCN:'请求数'},
+  inputTokens:{en:'Input tokens',ja:'入力トークン',zhCN:'输入 token'},
+  outputTokens:{en:'Output tokens',ja:'出力トークン',zhCN:'输出 token'},
+  cacheHits:{en:'Cache hits',ja:'キャッシュヒット',zhCN:'缓存命中'},
+  time:{en:'Time',ja:'時刻',zhCN:'时间'},
+  path:{en:'Path',ja:'パス',zhCN:'路径'},
+  status:{en:'Status',ja:'ステータス',zhCN:'状态'},
+  duration:{en:'Duration',ja:'所要時間',zhCN:'耗时'},
+  input:{en:'Input',ja:'入力',zhCN:'输入'},
+  output:{en:'Output',ja:'出力',zhCN:'输出'},
+  cache:{en:'Cache',ja:'キャッシュ',zhCN:'缓存'},
+  backToList:{en:'Back to list',ja:'一覧に戻る',zhCN:'返回列表'},
+  whatClientSent:{en:'What the client sent',ja:'クライアントからの送信内容',zhCN:'客户端发送的信息'},
+  whatUpstreamReturned:{en:'What upstream returned',ja:'上流からの応答内容',zhCN:'上游返回的信息'},
+  whatGatewayProcessed:{en:'What the gateway processed',ja:'ゲートウェイの処理結果',zhCN:'网关处理后的信息'},
+  hit:{en:'Hit',ja:'ヒット',zhCN:'命中'},
+  noRecords:{en:'No records yet',ja:'記録はありません',zhCN:'暂无记录'},
+  none:{en:'(none)',ja:'(なし)',zhCN:'(无)'}
 };
-function T(k){const e=L[k];return e?(locale==='en'?e.en:e.zhCN):k;}
+function T(k){const e=L[k];return e?(locale==='en'?e.en:(locale==='zh-CN'?e.zhCN:e.ja)):k;}
 function applyI18n(){
+  document.documentElement.lang=locale;
   document.title=T('title');
   $('h1').textContent=T('h1');
   $('intro').textContent=T('intro');

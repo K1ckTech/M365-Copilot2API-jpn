@@ -1,80 +1,80 @@
-# HAR 逆向报告 05：SignalR 流式响应帧结构与内容形态
+# HAR リバースエンジニアリングレポート 05：SignalR ストリーミング応答フレーム構造とコンテンツ形態
 
-> **本文档回答什么问题**：服务端的流式响应应该怎么读——903 帧 WebSocket 流量的 SignalR 类型分布与时序规律、writeAtCursor 与 snapshot 冗余双通道的正确消费方式、引用/建议问题/图片生成的挂载位置与出现时机，以及 client.go 流解析逻辑的遗漏帧类型清单（G1-G9）。
+> **本ドキュメントが答える問い**：サーバーからのストリーミング応答をどう読み取るべきか――903 フレームの WebSocket トラフィックにおける SignalR 種別分布と時系列法則、`writeAtCursor` と `snapshot` の冗長 2 チャネルの正しい消費方法、引用／サジェスト質問／画像生成の格納位置と出現タイミング、および `client.go` のストリーム解析ロジックにおける見落としフレーム種別一覧（G1〜G9）。
 >
-> 数据源：本地抓包文件 har1.har ~ har6.har，其中含 Chathub WebSocket `_webSocketMessages` 的会话共 **13 个**（har1×6、har4×7；har2/3/5/6 的 WS 为 Trouter/AugLoop/Designer，非 Chathub）。
-> 原始 WS 帧 **903 帧**，按 `\x1e` 切分后得 **925 条 SignalR 记录**。解析脚本：Python（frames.jsonl 中间产物）。
-> 本文所有样本均已脱敏（OID/TID/sessionId/messageId 截断或替换）。
+> データソース：ローカルキャプチャファイル `har1.har`〜`har6.har` のうち、ChatHub WebSocket `_webSocketMessages` を含むセッション計 **13 件**（`har1`×6、`har4`×7。`har2/3/5/6` の WS は Trouter / AugLoop / Designer であり ChatHub ではない）。
+> 生 WS フレーム **903 フレーム** を `\x1e` で分割し **925 件の SignalR レコード** を取得。解析スクリプト：Python（中間成果物 `frames.jsonl`）。
+> 本ドキュメントの全サンプルは匿名化済み（OID / TID / sessionId / messageId を短縮・置換）。
 
 ---
 
-## 1. 帧类型全量分布与时序
+## 1. フレーム種別の全体分布と時系列
 
-### 1.1 类型统计（925 条记录）
+### 1.1 種別統計（925 レコード）
 
-| SignalR type | 方向 | 数量 | 含义 | 备注 |
+| SignalR type | 方向 | 件数 | 意味 | 備考 |
 |---|---|---|---|---|
-| 握手（无 type） | 双向 | 26 | `{"protocol":"json","version":1}` / `{}` ack | 13 会话 × 2 |
-| 6 Ping | client→srv | 30 | 心跳 | 握手后立即发首个（+0.12s） |
-| 6 Ping | srv→client | 16 | 心跳 | 仅在空闲 >15s 时出现 |
-| 4 StreamInvocation | client→srv | 13 | 发起对话，target=`chat`, invocationId=`"0"` | 12 个完整回合 + 1 个重连 |
-| 1 Invocation target=`update` | srv→client | **792** | 流式更新主通道 | 见 §2 |
-| 1 Invocation target=`Metrics` | client→srv | 24 | 客户端遥测回传 | 见 §2.5 |
-| 2 StreamItem | srv→client | **12** | 每回合恰好 1 个，最终态快照 | 见 §2.4 |
-| 3 Completion | srv→client | **12** | 每回合恰好 1 个，`{"type":3,"invocationId":"0"}` | 无 error/result 字段 |
+| ハンドシェイク（type なし） | 双方向 | 26 | `{"protocol":"json","version":1}` / `{}` ack | 13 セッション × 2 |
+| 6 Ping | client→srv | 30 | ハートビート | ハンドシェイク直後に初回送信（+0.12 秒） |
+| 6 Ping | srv→client | 16 | ハートビート | アイドル >15 秒時のみ出現 |
+| 4 StreamInvocation | client→srv | 13 | 対話開始、target=`chat`、invocationId=`"0"` | 完了ターン 12 ＋ 再接続 1 |
+| 1 Invocation target=`update` | srv→client | **792** | ストリーミング更新主チャネル | §2 参照 |
+| 1 Invocation target=`Metrics` | client→srv | 24 | クライアントテレメトリ送信 | §2.5 参照 |
+| 2 StreamItem | srv→client | **12** | ターンごとに厳密に 1 件、最終状態スナップショット | §2.4 参照 |
+| 3 Completion | srv→client | **12** | ターンごとに厳密に 1 件、`{"type":3,"invocationId":"0"}` | error / result フィールドなし |
 
-关键结论：
-- **type=3 Completion 是空壳**：`{"type":3,"invocationId":"0"}`，不带 result/error。真正的最终文本在 type=2 的 `item.result.message` 里。以 type=3 作为流结束信号是正确的，但不能从 type=3 取内容。
-- **每用户回合的帧序列固定为**：`handshake → ping → type4(chat) → [Progress → throttling → cursor+首快照 → (delta ∥ snapshot)×N → isLastUpdate → patch(spokenText) → suggestion挂载 → ReferencesListComplete] → type2(StreamItem) → type3`。
-- 一个 WS 连接承载一个回合；多轮对话 = 多条 WS（与 03 号文档结论一致）。har4#246 与 #546 共享同一 chatsessionid（图像生成后的重连续传），此时 #546 无 type4。
+重要な結論：
+- **`type=3` Completion は空殻**：`{"type":3,"invocationId":"0"}` のみで result/error を持たない。真の最終テキストは `type=2` の `item.result.message` にある。`type=3` をストリーム終了シグナルとして使うのは正しいが、本文抽出には使えない。
+- **各ターンのフレーム順序は固定**：`handshake → ping → type4(chat) → [Progress → throttling → cursor+初回スナップショット → (delta ∥ snapshot)×N → isLastUpdate → patch(spokenText) → suggestion付与 → ReferencesListComplete] → type2(StreamItem) → type3`。
+- 1 本の WS 接続で 1 ターンを処理し、マルチターン会話＝複数本の WS 接続（レポート 03 の結論と一致）。`har4#246` と `#546` は同一 `chatsessionid` を共有（画像生成後の再接続再開）しており、`#546` では `type=4` を送らない。
 
-### 1.2 时序间隔规律
+### 1.2 時系列間隔の法則
 
-| 会话 | 记录数 | 时长 | 服务端 ping 数 | ping 间隔 | 帧间 gap(max) |
+| セッション | レコード数 | 所要時間 | サーバー ping 数 | ping 間隔 | フレーム間 gap (max) |
 |---|---|---|---|---|---|
-| har1#364 | 23 | 6s | 0 | - | 2.8s |
-| har1#650 | 30 | 58s | 3 | 15~16s | 15.9s |
-| har1#976 | 212 | 31s | 2 | 15s 整 | 8.5s |
-| har4#201 | 100 | 22s | 1 | - | 5.4s |
-| har4#246 | 223 | **148s**(图像生成) | 6 | 15~16.7s | 16.0s |
+| `har1#364` | 23 | 6s | 0 | - | 2.8s |
+| `har1#650` | 30 | 58s | 3 | 15〜16s | 15.9s |
+| `har1#976` | 212 | 31s | 2 | 15s ちょうど | 8.5s |
+| `har4#201` | 100 | 22s | 1 | - | 5.4s |
+| `har4#246` | 223 | **148s** (画像生成) | 6 | 15〜16.7s | 16.0s |
 
-- 客户端 ping：握手后 ~0.1s 发第一个，之后每 **15s** 一个（无论忙闲）。
-- 服务端 ping：仅在流式间隙 >15s 时插入（如外部长时间搜索/生图），间隔同样 15~16s。
-- **读超时建议 ≥45s**（3 个 ping 周期）；90s（现网实现值）安全。
-- 首 token 延迟：Metrics 遥测显示 RequestSent→FirstTokenReceived ≈ 0.9s（简单问答）到数十秒（搜索+生图）。
+- クライアント ping：ハンドシェイク後約 0.1 秒で初回送信、以降ビジー・アイドル問わず **15 秒ごと**。
+- サーバー ping：ストリーミングの空白が 15 秒を超えた場合（長時間の外部検索や画像生成など）のみ挿入され、間隔は同じく 15〜16 秒。
+- **読み取りタイムアウト推奨値：45 秒以上**（ping 3 周期分）。現行実装の 90 秒は十分安全。
+- 初回トークン遅延：`Metrics` テレメトリ上、`RequestSent→FirstTokenReceived` は約 0.9 秒（単純 QA）〜数十秒（検索＋画像生成）。
 
 ---
 
-## 2. type=1 update 帧解剖
+## 2. `type=1` `update` フレーム解剖
 
-### 2.1 arguments[0] 顶层字段全集（792 帧实测）
+### 2.1 `arguments[0]` トップレベルフィールド全集（792 フレーム実測）
 
-| 字段 | 出现帧数 | 类型与含义 |
+| フィールド | 出現フレーム数 | 型と意味 |
 |---|---|---|
-| `nonce` | 779 | Base64 随机串（如 `<NONCE_SAMPLE>`），帧去重/防重放标记 |
-| `messages` | 499 | 消息数组（快照通道 + Progress + Suggestion + 标记帧），见 §2.2 |
-| `requestId` | 496 | = 用户消息 messageId/clientCorrelationId |
-| `writeAtCursor` | **274** | string，游标增量文本，见 §3 |
-| `references` | 274 | dict，与 writeAtCursor 同帧出现的引用增量，见 §4 |
-| `cursor` | **12** | object，每回合首帧一次，见 §3.1 |
-| `isLastUpdate` | 11 | bool=true，最终权威快照标记 |
-| `patches` | 7 | JSON-Patch 数组，实测只清空 spokenText |
-| `throttling` | 12 | object，回合级配额计数器，见 §5 |
-| `messageIdsToDelete` | 2 | string[]，指示客户端删除临时消息（生图 Progress 卡） |
-| `conversationTransferToken` / `meteringInformation` / `suggestedResponses` | **0** | ⚠️ 这三个字段在 update 参数里**从未出现** |
+| `nonce` | 779 | Base64 ランダム文字列（`<NONCE_SAMPLE>` 等）、フレーム重複排除／リプレイ防止 |
+| `messages` | 499 | メッセージ配列（スナップショットチャネル＋Progress＋Suggestion＋マーカーフレーム）、§2.2 参照 |
+| `requestId` | 496 | ユーザーメッセージの `messageId`/`clientCorrelationId` と同値 |
+| `writeAtCursor` | **274** | string、カーソル追記差分テキスト、§3 参照 |
+| `references` | 274 | dict、`writeAtCursor` と同フレームに載る引用差分、§4 参照 |
+| `cursor` | **12** | object、各ターンの初回テキストフレームで 1 回のみ、§3.1 参照 |
+| `isLastUpdate` | 11 | bool=`true`、最終確定スナップショットマーカー |
+| `patches` | 7 | JSON-Patch 配列、実測では `spokenText` のクリアのみ |
+| `throttling` | 12 | object、ターン単位のクォータカウンタ、§5 参照 |
+| `messageIdsToDelete` | 2 | string[]、クライアントへ一時メッセージ（画像生成 Progress カード）の削除を指示 |
+| `conversationTransferToken` / `meteringInformation` / `suggestedResponses` | **0** | ⚠️ これら 3 フィールドは `update` 引数レベルには**一度も出現しない** |
 
-### 2.2 messages[].messageType 枚举（接收方向）
+### 2.2 `messages[].messageType` 列挙（受信方向）
 
-服务端在 903 帧中实际发出的 messageType 只有 **4 种**：
+サーバーが 903 フレーム中で実際に送信した `messageType` は **4 種類のみ**：
 
-| messageType | 条数 | contentOrigin | 结构特征 |
+| `messageType` | 件数 | `contentOrigin` | 構造的特徴 |
 |---|---|---|---|
-| （缺省=Chat 文本流） | 468 | `DeepLeo` | 累计快照文本，见 §3.2 |
-| `Progress` | 20 | `EarlyProgress`(6) / `ImageGeneration`(6) / 空(8) | 进度卡 |
-| `ReferencesListComplete` | 11 | 空 | 引用列表完结标记，text=""，无 body |
-| `Suggestion` | （独立消息 69 条 contentOrigin） | `SuggestionsProviderService` | 建议问题，见 §4.3 |
+| （省略＝Chat テキストストリーム） | 468 | `DeepLeo` | 累積スナップショットテキスト、§3.2 参照 |
+| `Progress` | 20 | `EarlyProgress`(6) / `ImageGeneration`(6) / 空(8) | 進捗カード |
+| `ReferencesListComplete` | 11 | 空 | 引用リスト完了マーカー、`text=""`、ボディなし |
+| `Suggestion` | （独立メッセージ 69 件の contentOrigin） | `SuggestionsProviderService` | 提案質問、§4.3 参照 |
 
-请求侧 `allowedMessageTypes`（type=4 声明的 30 种全量）：
+リクエスト側 `allowedMessageTypes`（`type=4` で宣言する全 30 種）：
 
 ```json
 ["Chat","Suggestion","InternalSearchQuery","Disengaged","InternalLoaderMessage",
@@ -86,56 +86,56 @@
  "SideBySide","ReferencesListComplete","SwitchRespondingEndpoint"]
 ```
 
-⚠️ **InternalSearchQuery / GeneratedCode / RenderCardRequest / SearchQuery / Disengaged 等 20+ 种声明类型在这 903 帧中一次都没出现过**——它们是协议保留位。M365 Copilot 把搜索查询塞进 `Progress.contentType="SearchResults"`（见 §2.3），把代码执行结果并入正文 Markdown，而不是像 Sydney 那样发独立 messageType。**不要照抄 Sydney 的 allowedMessageTypes 处理表**。
+⚠️ **`InternalSearchQuery` / `GeneratedCode` / `RenderCardRequest` / `SearchQuery` / `Disengaged` 等 20 種以上の宣言タイプは 903 フレーム中に一度も出現していない**――これらはプロトコル予約枠である。M365 Copilot は検索クエリを `Progress.contentType="SearchResults"`（§2.3）に格納し、コード実行結果を本文 Markdown へ統合しており、旧 Sydney のように独立 `messageType` を送信しない。**旧 Sydney の `allowedMessageTypes` 処理テーブルをそのまま流用すべきではない。**
 
-### 2.3 Progress 子形态（contentType 枚举）
+### 2.3 `Progress` のサブ形態（`contentType` 列挙）
 
-| contentType | 条数 | text 样例 | 关键附加字段 |
+| `contentType` | 件数 | `text` 例 | 主要追加フィールド |
 |---|---|---|---|
-| `EarlyProgress` | 18 | `"正在处理…"` `"正在深入分析…"` `"正在整理…"` | isExpanded=false, isPersisted, addToChainOfThought=false |
-| `SearchResults` | 4 | `"好的，我将搜索 'today world news…'..."` / `"正在搜索..."` | **searchQueries: ["..."]** —— 搜索意图在此 |
-| `image` | 8 | `"Loading image"` | contentGenerationProgressList[]，见 §4.2 |
-| `GraphicArt` | 8 | （同上，完成态） | 同上 + ImageReferenceUrls |
+| `EarlyProgress` | 18 | `"処理中…"` / `"詳細に分析中…"` / `"整理中…"` | `isExpanded=false`, `isPersisted`, `addToChainOfThought=false` |
+| `SearchResults` | 4 | `"わかりました、'today world news…' を検索します..."` / `"検索中..."` | **`searchQueries: ["..."]`** ――検索意図はここに格納 |
+| `image` | 8 | `"Loading image"` | `contentGenerationProgressList[]`、§4.2 参照 |
+| `GraphicArt` | 8 | （同上、完了状態） | 同上 ＋ `ImageReferenceUrls` |
 
-Progress/EarlyProgress 样本（脱敏）：
+`Progress`/`EarlyProgress` サンプル（匿名化済み）：
 
 ```json
-{"text":"正在处理…","isExpanded":false,"isPersisted":true,"addToChainOfThought":false,
+{"text":"処理中…","isExpanded":false,"isPersisted":true,"addToChainOfThought":false,
  "contentType":"EarlyProgress","author":"bot","createdAt":"2026-08-05T09:55:24.9Z",
  "timestamp":"…","messageId":"<MESSAGE_ID>","offense":"Unknown","contentOrigin":"EarlyProgress"}
 ```
 
-SearchResults 样本：
+`SearchResults` サンプル：
 
 ```json
-{"text":"正在搜索...","isExpanded":false,"isPersisted":false,"addToChainOfThought":false,
+{"text":"検索中...","isExpanded":false,"isPersisted":false,"addToChainOfThought":false,
  "contentType":"SearchResults","searchQueries":["AI news August 2026 OpenAI Anthropic Google"],
  "author":"bot","messageType":"Progress","messageId":"<MESSAGE_ID>","turnCount":2}
 ```
 
-时序：EarlyProgress 在 type4 后 **~50ms** 到达，是最早的生命信号；SearchResults 在工具调用前发出。
+タイミング：`EarlyProgress` は `type=4` 後 **約 50ms** で到着する最速の生存シグナル、`SearchResults` はツール実行前に届く。
 
-### 2.4 Chat 缺省型消息（DeepLeo 快照）字段全集
+### 2.4 Chat デフォルト型メッセージ（`DeepLeo` スナップショット）全フィールド
 
-468 条 DeepLeo 消息的字段出现率：
+468 件の `DeepLeo` メッセージのフィールド出現率：
 
 ```
 text/author/responseIdentifier/createdAt/timestamp/messageId/offense/
 adaptiveCards/sourceAttributions/contentOrigin  100%
-references        97% (dict, 可空)          spokenText   52%
-scores            4.7% (仅 isLastUpdate/final 帧)   requestId/suggestedResponses  2.3%(收尾帧)
+references        97% (dict, 空あり)          spokenText   52%
+scores            4.7% (isLastUpdate/final フレームのみ)   requestId/suggestedResponses  2.3% (終了付近フレーム)
 ```
 
 要点：
-- `responseIdentifier:"Default"` 固定。
-- `adaptiveCards[0].body[0].text` 与 `text` 内容一致（渲染副本）；cursor 路径正指向这里。
-- `sourceAttributions` **恒为 []**（Sydney 的引用字段在 M365 已废弃，引用走 references dict，见 §4.1）。
-- `offense`: user 消息常见 "None"/"Unknown"；异常值可作内容拦截信号（Go 已利用）。
-- author=user 的消息（type2 回显）带 `entityAnnotationTypes:["People","File","Event","Email","TeamsMessage"]`、`inputMethod:"Keyboard"`、`turnCount:N`、`storageMessageId`。
+- `responseIdentifier:"Default"` で固定。
+- `adaptiveCards[0].body[0].text` は `text` と同一内容（描画用コピー）。`cursor` パスはここを指す。
+- `sourceAttributions` は **常に `[]`**（Sydney の引用フィールドは M365 で廃止され、引用は `references` dict を使う、§4.1 参照）。
+- `offense`：user メッセージでは `"None"`/`"Unknown"` が通常。異常値はコンテンツブロックシグナルとして活用可能（Go 実装で利用済み）。
+- `author=user` のメッセージ（`type=2` エコー）には `entityAnnotationTypes:["People","File","Event","Email","TeamsMessage"]`、`inputMethod:"Keyboard"`、`turnCount:N`、`storageMessageId` が含まれる。
 
-### 2.5 target=Metrics（client→srv，遥测）
+### 2.5 `target=Metrics`（client→srv、テレメトリ）
 
-两种形态，均由浏览器发出（我们的实现模拟了它，服务端不校验也不依赖）：
+ブラウザが送信する 2 形態（本実装でも模倣しているがサーバーは検証・依存していない）：
 
 ```json
 {"arguments":[{"Timestamps":{"ConnectionStart":"…","UserInputStart":"…",
@@ -145,144 +145,144 @@ scores            4.7% (仅 isLastUpdate/final 帧)   requestId/suggestedRespons
   "LastTokenReceived":"…","SuggestionsReceived":"…"}}],"target":"Metrics","type":1}
 ```
 
-har4 还发了量化版：`ReceivedTokenMetrics{TokenCount,CharCount,TimeBetweenTokens{Mean,Median,Sd,Variance,Max,Min},AverageChunkSize}` 和 `RenderedChunkMetrics{ChunkCount,ChunkRateStatistics,BurstRate,StallRate}`。纯遥测，可忽略。
+`har4` では定量版として `ReceivedTokenMetrics{TokenCount,CharCount,TimeBetweenTokens{Mean,Median,Sd,Variance,Max,Min},AverageChunkSize}` と `RenderedChunkMetrics{ChunkCount,ChunkRateStatistics,BurstRate,StallRate}` も送信されている。純粋なテレメトリであり無視可能。
 
 ---
 
-## 3. ★ writeAtCursor vs snapshot 双通道（核心发现）
+## 3. ★ `writeAtCursor` vs `snapshot` の 2 チャネル構造（核心的発見）
 
-### 3.1 cursor 帧（每回合第一帧文本，建立游标锚点）
+### 3.1 `cursor` フレーム（各ターン初回テキスト、カーソルアンカー設定）
 
 ```json
 {"type":1,"target":"update","arguments":[{
   "cursor":{"j":"$['<BOT_MESSAGE_ID>'].adaptiveCards[0].body[0].text","p":-1},
-  "messages":[{"text":"你好","author":"bot","messageId":"<BOT_MESSAGE_ID>",
+  "messages":[{"text":"こんにちは","author":"bot","messageId":"<BOT_MESSAGE_ID>",
     "adaptiveCards":[{"type":"AdaptiveCard","version":"1.0",
-      "body":[{"type":"TextBlock","text":"你好","wrap":true}]}],
+      "body":[{"type":"TextBlock","text":"こんにちは","wrap":true}]}],
     "contentOrigin":"DeepLeo"}],
   "nonce":"<NONCE_SAMPLE>","requestId":"<REQ_ID_A>"}]}
 ```
 
-- `cursor.j` = JSONPath，**12 个会话全部**指向 `$['<botMessageId>'].adaptiveCards[0].body[0].text`。
-- `cursor.p` = 写入偏移，**全部为 -1（末尾追加）**。未观察到 p>=0 的中间插入或改写。
-- cursor 帧本身同时携带第一份快照（首 token）。
+- `cursor.j` ＝ JSONPath。**12 セッションすべて**で `$['<botMessageId>'].adaptiveCards[0].body[0].text` を指す。
+- `cursor.p` ＝ 書き込みオフセット。**すべて `-1`（末尾追記）** であり、`p>=0` による途中挿入・書き換えは未観測。
+- `cursor` フレーム自体も同時に初回スナップショット（最初のトークン）を運ぶ。
 
-### 3.2 双通道语义：并行冗余流，不是互补增量
+### 3.2 2 チャネルの意味論：補完的差分ではなく並列冗長ストリーム
 
-对 har4#246（222 帧）逐帧回放得到铁证（len 单调序列）：
+`har4#246`（222 フレーム）のフレーム単位リプレイによる実証（文字長が単調増加）：
 
 ```
 [022] CURSOR(p=-1) + snapshot len=1   '#'
-[023] DELTA " 全能力测试结"
-[024] DELTA "简版）\n\n"
-[025] snapshot len=18  '# 全能力测试结果（精简版）\n\n##'     ← 包含了上面两条 delta
-[026] snapshot len=21 …                                        ← 继续单调增长
+[023] DELTA " 全機能テスト結果（"
+[024] DELTA "簡易版）\n\n"
+[025] snapshot len=18  '# 全機能テスト結果（簡易版）\n\n##'     ← 上記 2 件の delta を内包済み
+[026] snapshot len=21 …                                       ← さらに単調増加
 [044] DELTA "Google" + refs[1]
-[048] snapshot len=251 …                                       ← 又包含
+[048] snapshot len=251 …                                      ← 再度内包
 …
 ```
 
-统计验证（13 个会话全量）：
+統計検証（全 13 セッション）：
 
-| 会话 | snapshot 帧数 | delta 帧数 | 快照回退(shrink)次数 |
+| セッション | snapshot フレーム数 | delta フレーム数 | スナップショット縮小 (shrink) 回数 |
 |---|---|---|---|
-| har1#364 | 8 | 3 | 0 |
-| har1#976 | 91 | 105 | 0 |
-| har4#246 | 135 | 62 | 0 |
-| 其余 10 会话 | 3~70 | 2~25 | 0 |
-| **合计** | **468** | **274** | **0** |
+| `har1#364` | 8 | 3 | 0 |
+| `har1#976` | 91 | 105 | 0 |
+| `har4#246` | 135 | 62 | 0 |
+| その他 10 セッション | 3〜70 | 2〜25 | 0 |
+| **合計** | **468** | **274** | **0** |
 
-**结论（直接决定 emitSnapshot/finalizeText 正确性）：**
+**結論（`emitSnapshot`/`finalizeText` の正当性を直接規定）：**
 
-1. `messages[].text`(DeepLeo) 是**累计全量快照**，严格前缀单调递增（0 次回退），每个 snapshot 都已包含此前所有 delta 的内容；
-2. `writeAtCursor` 是**追加式 delta**，写入位置恒为文末（p=-1），与后续 snapshot 内容重叠；
-3. 两通道是同一文本流的**冗余双写**（服务端对渲染层和文本层各推一份），**绝不能把两者线性拼接**——会把每段文字算两遍；
-4. delta 可能被 snapshot 部分覆盖或完全跳过（snapshot 直接跳到更靠前的位置），**任何时刻以最新 snapshot 为准**；
-5. `isLastUpdate:true` 帧 = 最终权威快照（附 scores 安全分）；type2 `item.result.message` = 最终兜底（二者内容一致）；
-6. 尾部完整性：最后一个 delta 的内容必然出现在其后的某个 snapshot 中（replay 验证 ✓）。因此**只用 snapshot 通道不会丢字，只用 delta 通道才会丢**。
+1. `messages[].text`（DeepLeo）は**累積全体スナップショット**であり、厳格な前方一致単調増加（巻き戻り 0 回）で、すべてのスナップショットがそれ以前の全 delta を包含している。
+2. `writeAtCursor` は**末尾追記型 delta**（常に `p=-1`）であり、後続スナップショットと内容が重複する。
+3. 両チャネルは同一テキストストリームの**冗長二重送信**（サーバーが描画層とテキスト層の双方へ配信）であり、**決して線形結合してはならない**（同じ文が二重出力される）。
+4. delta は後続スナップショットで部分上書き／完全スキップされ得るため、**いかなる時点でも最新スナップショットが正**となる。
+5. `isLastUpdate:true` フレーム ＝ 最終確定スナップショット（安全スコア `scores` 付き）、`type=2` の `item.result.message` ＝ 最終フォールバック（内容は同一）。
+6. 末尾完全性：最後の delta の内容は必ず後続のどこかのスナップショットに含まれる（リプレイ検証済み ✓）。よって **snapshot チャネルのみでも文字欠損は起きないが、delta チャネルのみだと欠損が起きる**。
 
-### 3.3 对 Go 实现（client.go emitSnapshot, :581）的验证意见
+### 3.3 Go 実装（`client.go` `emitSnapshot` :581）への検証所見
 
-现实现的「prefix 匹配发尾差、非前缀且更长则丢弃并计数 skippedSnapshots、最终 finalizeText 用 type2 result.message 对账」策略与本协议实测行为**完全匹配**：
-- delta "！" 在 cur="你好" 时因非前缀被 skip（len("！")<=len("你好") 分支），随后 snapshot "你好！很" 补齐——skip 无损；
-- finalizeText 三分支（streamed≥final / final 为 streamed 前缀 / 分歧取 final）覆盖了 §3.2 的全部情形；
-- **唯一理论缺口**：若连接在 isLastUpdate/type2 之前中断，已发送的 delta 尾部可能与真实文本有微小出入（delta 先于 snapshot 到达的窗口内）。当前 90s 读超时 + type2 兜底下概率极低。
+現行実装の「前方一致なら末尾差分を送信、非前方一致かつ長い場合は破棄して `skippedSnapshots` をカウント、最終的に `finalizeText` で `type=2` `result.message` と突合する」戦略は、本プロトコルの実測挙動と**完全に整合している**：
+- `cur="こんにちは"` のときに delta `"！"` が来ても非前方一致としてスキップされ、直後の snapshot `"こんにちは！お"` で補完されるため無欠損。
+- `finalizeText` の 3 分岐（`streamed >= final` / `final` が `streamed` の前方一致 / 分岐時は `final` 採用）は §3.2 の全パターンを網羅。
+- **唯一の理論上の隙間**：`isLastUpdate`/`type=2` 到達前に接続が切れた場合、直前に送った delta 末尾と最終テキストに微小な差異が残る可能性はあるが、現行の 90 秒タイムアウト＋`type=2` 補完により発生確率は極めて低い。
 
 ---
 
-## 4. 引用 / 图片 / 建议的出现时机与字段
+## 4. 引用／画像／サジェストの出現タイミングとフィールド
 
-### 4.1 references（引用）——注意挂载位置！
+### 4.1 `references`（引用）――格納位置に注意！
 
-**主载体是 messages[].references，不是 update 参数级 references**（与直觉相反）：
+**主たる格納場所は `update` 引数レベルの `references` ではなく `messages[].references` である**（直感と逆）：
 
-| 挂载点 | 形态 | 实测规模 |
+| 格納箇所 | 形式 | 実測規模 |
 |---|---|---|
-| update 参数级 `arg.references` | dict | 274 帧携带，其中 **265 帧为空 {}**，仅 10 个真实条目 |
-| **DeepLeo 消息级 `msg.references`** | dict | **933 个条目**（随快照累积重复下发），单次 web 搜索回合去重后 6~7 条 |
-| `msg.sourceAttributions` | array | **恒为 []，死字段** |
+| `update` 引数レベル `arg.references` | dict | 274 フレームに存在するが、うち **265 フレームは空 `{}`**、実エントリはわずか 10 件 |
+| **DeepLeo メッセージレベル `msg.references`** | dict | **933 エントリ**（スナップショットごとに累積再送）、1 回の Web 検索ターンで重複除去後 6〜7 件 |
+| `msg.sourceAttributions` | array | **常に `[]`（デッドフィールド）** |
 
-键格式：`"{label}-{8位hex}"`，如 `1-d07884`、`5-5b3f35`；另有 `uncite-{hex}` 键（提及但未正式引用的来源）。
+キー形式：`"{label}-{8桁hex}"`（例：`1-d07884`、`5-5b3f35`）。ほかに `uncite-{hex}` キー（言及されたが正式引用されていないソース）がある。
 
-值结构（脱敏）：
+値構造（匿名化済み）：
 
 ```json
 {"targetLink":"https://example.com/article",
  "displayData":{"type":"text/json","renderType":"CITATION",
    "content":"{\"metadata\":{\"type\":\"Web\",\"referenceType\":0,\"referenceId\":\"turn2search2\","
             + "\"citationRefId\":\"turn2search2\",\"suppressCitation\":false,\"isExternal\":false},"
-            + "\"label\":\"1\",\"providerDisplayName\":\"站点名…\",\"Title\":\"标题…\","
-            + "\"snippet\":\"摘要…\",\"lastUpdatedDate\":\"2026-8-1 00:00:00\"}"}}
+            + "\"label\":\"1\",\"providerDisplayName\":\"サイト名…\",\"Title\":\"タイトル…\","
+            + "\"snippet\":\"要約…\",\"lastUpdatedDate\":\"2026-8-1 00:00:00\"}"}}
 ```
 
-- `displayData.content` 是**转义 JSON 字符串**，需二次 parse 才能拿到 Title/snippet/label。
-- metadata.type 实测只有 `"Web"`（本批 HAR 无内部文件引用回合；File 类引用预期也走此结构）。
-- **出现时机**：首份 DeepLeo 快照即可能带空 dict；真实条目从第一次搜索完成后开始累积，大量条目搭写在 **writeAtCursor delta 帧**的参数级 references 上（对应 variants 中 `feature.enableDeltaStreamingForReferences`）；最终全集在 isLastUpdate 快照与 type2 里各有一份。
-- `ReferencesListComplete` 标记帧（无 body）紧随最后一条引用到达，可作为 citations 收口信号。
+- `displayData.content` は**エスケープされた JSON 文字列**であり、Title / snippet / label を取り出すには二重パースが必要。
+- `metadata.type` は実測では `"Web"` のみ（本 HAR 群に社内ファイル引用ターンなし。File 系引用も同構造の見込み）。
+- **出現タイミング**：初回 DeepLeo スナップショットから空 dict が付くことがあり、初回検索完了後から実エントリが蓄積され、一部は `writeAtCursor` delta フレームの引数レベル `references` にも相乗りする（`variants` の `feature.enableDeltaStreamingForReferences` に対応）。最終全量は `isLastUpdate` スナップショットと `type=2` の双方に含まれる。
+- `ReferencesListComplete` マーカーフレーム（ボディなし）が最後の引用直後に届くため、citations 確定シグナルとして使える。
 
-### 4.2 图片生成（GraphicArt）生命周期
+### 4.2 画像生成（`GraphicArt`）のライフサイクル
 
-全部发生在 update 流内（无独立 channel），状态机：
+すべて `update` ストリーム内で完結する（独立チャネルなし）。状態遷移：
 
 ```
 t+4.9s   Progress(contentType=image, status=null, ImageReferenceUrls=[], pollUrl=P, fileToken=F)
 t+26.4s  同一 message 更新: status=2, ImageReferenceUrls=[designer document.ashx URL]
-t+27.6s  messageIdsToDelete=["<该Progress消息id>"]   ← 清理临时卡
-t+30.8s  type2 最终 item（GraphicArt 消息入 messages）
+t+27.6s  messageIdsToDelete=["<当該Progressメッセージid>"]   ← 一時カードの削除
+t+30.8s  type=2 最終 item（GraphicArt メッセージが messages に格納）
 ```
 
-`contentGenerationProgressList[0]` 字段：
+`contentGenerationProgressList[0]` フィールド：
 
 ```json
 {"contentType":"image","size":"Xlimage","orientation":"Landscape",
- "pollUrl":"<base64>",           // 解码: {"PollId":"<POLL_ID>","Intent":0,"FileToken":"<REDACTED_TOKEN>","SubIntent":null,"Handled":true,"InteractionId":null}
+ "pollUrl":"<base64>",           // デコード: {"PollId":"<POLL_ID>","Intent":0,"FileToken":"<REDACTED_TOKEN>","SubIntent":null,"Handled":true,"InteractionId":null}
  "fileToken":"<IMAGE_FILE_TOKEN>",
  "ImageReferenceUrls":["https://designerapp.officeapps.live.com/designerapp/document.ashx?path=%2F…%2FDallEGeneratedImages%2Fdalle-….png&dcHint=JapanEast&speCId=…&fileToken=…"],
- "status":2}                      // null→2(Done)；中间态(1=Generating)本批未见
+ "status":2}                      // null→2(Done)。中間状態(1=Generating)は本バッチ未観測
 ```
 
-注意：**没有 `imageUrl` / `imageLink` 字面字段**（那是 Sydney 形态）。Go images.go 的泛型 URL walk 能抓到 ImageReferenceUrls，兼容。
+注意：**`imageUrl` / `imageLink` というリテラルフィールドは存在しない**（それは旧 Sydney の形式）。Go 側 `images.go` の汎用 URL 走査は `ImageReferenceUrls` を拾えるため互換性あり。
 
-### 4.3 suggestedResponses（建议问题）——挂载位置同样反直觉
+### 4.3 `suggestedResponses`（提案質問）――格納位置が同じく直感と逆
 
-实测 **11 帧全部挂在 bot Chat 消息的字段上**，参数级/type2 item 级均为 0 次；另有独立 `messageType=Suggestion` 消息（69 条 contentOrigin=SuggestionsProviderService）。
+実測 **11 フレームすべてが bot の Chat メッセージ上のフィールドに格納**されており、引数レベルおよび `type=2` item レベルでは 0 回。ほかに独立した `messageType=Suggestion` メッセージ（`contentOrigin=SuggestionsProviderService`、69 件）がある。
 
-- 时机：**isLastUpdate 之后 ~1.15s、completion 之前 ~0.6s**，单独一个 update 帧重新下发完整 bot 快照 + sugg[3]；
-- 字段：`commandText == text`（点击即发送的原文）、`hiddenText:"DynamicTurnN"`、`suggestionCategory:"DynamicTurnN"`、`author:"user"`(!)、`messageType:"Suggestion"`、`contentOrigin:"SuggestionsProviderService"`。
+- タイミング：**`isLastUpdate` の約 1.15 秒後、completion の約 0.6 秒前**に、単独の `update` フレームで完全な bot スナップショット＋`sugg[3]` を再配信。
+- フィールド：`commandText == text`（クリック時にそのまま送信される文言）、`hiddenText:"DynamicTurnN"`、`suggestionCategory:"DynamicTurnN"`、`author:"user"`(!)、`messageType:"Suggestion"`、`contentOrigin:"SuggestionsProviderService"`。
 
 ```json
-{"commandText":"你能讲个笑话吗？","text":"你能讲个笑话吗？","hiddenText":"DynamicTurnN",
+{"commandText":"ジョークを一つ話してもらえますか？","text":"ジョークを一つ話してもらえますか？","hiddenText":"DynamicTurnN",
  "suggestionCategory":"DynamicTurnN","author":"user","messageType":"Suggestion",
  "offense":"Unknown","contentOrigin":"SuggestionsProviderService","messageId":"<MSG_ID_SUGGESTION>"}
 ```
 
 ---
 
-## 5. throttling 帧完整结构与限流预测
+## 5. `throttling` フレーム完全構造とレート制限予測
 
-### 5.1 两个位置、两种粒度
+### 5.1 2 つの格納場所・2 つの粒度
 
-**① update 参数级（回合早期，type4 后 ~300ms，12/12 回合都有）——仅计数器：**
+**① `update` 引数レベル（ターン初期、`type=4` 後約 300ms、12/12 ターンすべてに出現）――カウンタのみ：**
 
 ```json
 {"throttling":{"maxNumUserMessagesInConversation":600,
@@ -290,7 +290,7 @@ t+30.8s  type2 最终 item（GraphicArt 消息入 messages）
                "numLongDocSummaryUserMessagesInConversation":0}}
 ```
 
-**② type2 item.throttling（回合结束态，12/12）——计数器 + metering 配额表：**
+**② `type=2` `item.throttling`（ターン終了状態、12/12）――カウンタ ＋ `metering` クォータ表：**
 
 ```json
 {"maxNumUserMessagesInConversation":600,
@@ -306,101 +306,101 @@ t+30.8s  type2 最终 item（GraphicArt 消息入 messages）
    "...":{"remainingAllowance":0}}}
 ```
 
-### 5.2 metering 能力清单（两账号实测并集，26 项）
+### 5.2 `metering` 能力一覧（2 アカウント実測の和集合、26 項目）
 
-| 能力 | 账号A(har1, Starter/Dogfood) | 账号B(har4, Starter) | 推测含义 |
+| 能力 | アカウント A (`har1`, Starter/Dogfood) | アカウント B (`har4`, Starter) | 推定される意味 |
 |---|---|---|---|
-| LLMOnly | 100 | 100 | 纯 LLM 问答配额（核心额度） |
-| ImageGeneration | 100 | 100 | 生图次数 |
-| VisualCreator / GraphicArt | 0 | 0 | 视觉创作（AAD 账号被禁，与 02 号文档 ErrorDisallowedAADUser 互证） |
-| FileReference | 3 | 3 | 文件引用 |
-| WXPAgentMode | 7 | 7 | Agent 模式动作数 |
-| ArtifactGeneration | —(无此键) | 3 | 产物生成 |
-| ReasoningModelTurnUsage | — | 10 | 推理模型回合 |
-| ClaudeOpusQuery | — | **100** | Claude Opus 直查总额 |
-| ClaudeOpusQuery75 | — | 75 | 子池 |
-| ClaudeOpusQueryDaily | — | 40 | 日配额 |
-| ClaudeOpusQueryDev / HourlyDev | — | 5 / 2 | 开发灰度池 |
-| ClaudeOpusQueryC1/C2/DailyC1/C2 | — | 0 | 备用池（未启用） |
-| CodeInterpreter/DeepResearch/CopilotTuning/DeepWork/NotebookCowork/ImageAnalysis/TenantDataAccess/PersonalDataAccess/CostQuota | 0 | 0 | 未授权能力 |
+| `LLMOnly` | 100 | 100 | 純粋な LLM 対話クォータ（中核枠） |
+| `ImageGeneration` | 100 | 100 | 画像生成回数 |
+| `VisualCreator` / `GraphicArt` | 0 | 0 | ビジュアル制作（AAD アカウントで無効、レポート 02 の `ErrorDisallowedAADUser` と整合） |
+| `FileReference` | 3 | 3 | ファイル参照 |
+| `WXPAgentMode` | 7 | 7 | Agent モードアクション数 |
+| `ArtifactGeneration` | — (キーなし) | 3 | アーティファクト生成 |
+| `ReasoningModelTurnUsage` | — | 10 | 推論モデルターン数 |
+| `ClaudeOpusQuery` | — | **100** | Claude Opus 直接クエリ総枠 |
+| `ClaudeOpusQuery75` | — | 75 | サブプール |
+| `ClaudeOpusQueryDaily` | — | 40 | 日次クォータ |
+| `ClaudeOpusQueryDev` / `HourlyDev` | — | 5 / 2 | 開発段階ロールアウト枠 |
+| `ClaudeOpusQueryC1/C2/DailyC1/C2` | — | 0 | 予備プール（未有効化） |
+| `CodeInterpreter` / `DeepResearch` / `CopilotTuning` / `DeepWork` / `NotebookCowork` / `ImageAnalysis` / `TenantDataAccess` / `PersonalDataAccess` / `CostQuota` | 0 | 0 | 未付与機能 |
 
-⚠️ 任务书提到的 `conversations/precision/userSlots` 字段**在本协议中不存在**——那是 Bing Chat/Sydney 时代的 throttling 形态。M365 chathub 的真实形态如上。
+⚠️ 調査メモにあった `conversations`/`precision`/`userSlots` フィールドは**本プロトコルには存在しない**――それらは Bing Chat / Sydney 時代の throttling 構造であり、M365 ChatHub の実体は上記の通りである。
 
-### 5.3 如何提前预测限流
+### 5.3 レート制限の事前予測方法
 
-1. **metering.remainingAllowance==0 的能力项 = 该能力已被硬禁**（非临时限流）：GraphicArt/VisualCreator=0 直接预测"无法生成图像"类拒绝，不必发请求试错；这与 02 号文档的 Designer 403 指纹形成双保险预检。
-2. **剩余额度是回合级下发**：每次对话结束的 type2 都刷新全表 → 2API 可缓存 per-account 配额水位，在 ImageGeneration/LLMOnly 接近 0 时主动降级/切换账号，而不是等文本通道的人话报错（rateLimited 启发式的根因即在此：上游不用 HTTP 429，而是把限流话术当正文发）。
-3. numUserMessagesInConversation/maxNum(600) 只反映**当前会话**轮次，跨会话不限；600 上限对 2API 无实际约束（每轮新建 conversation）。
-4. ClaudeOpusQuery 系列（账号B）证明**同一租户下不同账号的能力矩阵不同**，metering 表可作为账号能力指纹用于路由（选有 ClaudeOpusQuery 额度的账号跑 opus 类模型请求）。
+1. **`metering.remainingAllowance==0` の項目 ＝ ハード無効化された機能**（一時的制限ではない）：`GraphicArt`/`VisualCreator=0` であれば画像生成拒否を事前予測できるため試行リクエストを省ける。レポート 02 の Designer 403 指紋と二重の事前チェックになる。
+2. **残量はターン単位で配信**：毎回の会話終了時の `type=2` で全表が更新されるため、2API 側でアカウント別のクォータ水位をキャッシュし、`ImageGeneration`/`LLMOnly` が 0 に近づいたら能動的に縮退／アカウント切替できる（上流が HTTP 429 を返さず本文に制限文言を書くため `rateLimited` ヒューリスティックが必要だった背景）。
+3. `numUserMessagesInConversation`/`maxNum`(600) は**単一会話内**のターン数のみ反映し、別会話には影響しない。
+4. `ClaudeOpusQuery` 系（アカウント B）の存在により、**同一テナント内でもアカウントごとに能力マトリクスが異なる**ことが証明された。metering 表をアカウント能力指紋としてルーティング（Opus 系リクエストを `ClaudeOpusQuery` 残枠ありのアカウントへ振り分け）に活用できる。
 
 ---
 
-## 6. 对照 internal/chathub/client.go：遗漏帧类型与字段清单
+## 6. `internal/chathub/client.go` との照合：見落としフレーム種別・フィールド一覧
 
-已正确处理（HAR 数据验证通过）：normalize 的 kind 分类（ping/update/result/error/complete）、emitSnapshot 前缀对账、writeAtCursor 追加、patches→spokenText、参数级 references、offense/scores、type2 的 storageMessageId/throttling/result.message 兜底、finalizeText 三分支、images.go 泛型 URL 抓取（覆盖 ImageReferenceUrls）、Metrics 回传。
+正しく処理済み（HAR で検証完了）：`normalize` の kind 分類（ping/update/result/error/complete）、`emitSnapshot` 前方一致突合、`writeAtCursor` 追記、`patches`→`spokenText`、引数レベル `references`、`offense`/`scores`、`type=2` の `storageMessageId`/`throttling`/`result.message` フォールバック、`finalizeText` 3 分岐、`images.go` の汎用 URL 抽出（`ImageReferenceUrls` 網羅）、`Metrics` 返信。
 
-**遗漏/偏差（按危害排序）：**
+**見落とし／乖離（影響度順）：**
 
-| # | 问题 | 证据 | 影响 |
+| # | 問題 | 証拠 | 影響 |
 |---|---|---|---|
-| G1 | **conversationTransferToken 读错层级**：client.go:766 从 update 参数读，但 12/12 回合它只在 **type2 item** 上 | §2.1 表：参数级出现 0 次 | Result.ConversationTransferToken 恒为空；该 token（base64 `{"type":"FullConversation","conversationId":…}`）疑用于会话迁移/续接场景 |
-| G2 | **suggestedResponses 读错层级**：client.go:772/:888 分别找参数级与 item 级，但 11/11 帧它挂在 **bot 消息字段** `msg.suggestedResponses` | §4.3 | 建议问题永远拿不到（除非走 Suggestion 独立消息路径——classifyUpdateMessages 目前把它们当普通 text 事件丢给 onEvent 前就被过滤，实际也不会进 suggestions） |
-| G3 | **消息级 references 未解析**：client.go:812 只解析参数级（全数据集仅 10 条真实引用），**933 条引用都在 msg.references** | §4.1 | web 搜索回合的 citations 基本全丢；需在 DeepLeo 消息处理分支补 `m["references"]` 合并（按 key 去重累积） |
-| G4 | ReferencesListComplete 标记帧未消费 | §4.1 | 可用作 citations 收口/提前 finalize 信号，丢失影响小 |
-| G5 | type2 item 的 `defaultChatName`（会话标题=首问）、`firstNewMessageIndex`、`telemetry.startTime`、`result.serviceVersion` 未采集 | §2.4 样例 | defaultChatName 可直接做 OpenAI API 的会话标题/命名 |
-| G6 | `messageIdsToDelete` 未处理 | §4.2 | 仅 UI 层清理逻辑，API 场景无损 |
-| G7 | `cursor` 字段未读取（直接假设 append） | §3.1 | 当前 12/12 均 p=-1，假设成立；若未来出现 p>=0（中间改写）会静默出错，建议加防御日志 |
-| G8 | `isLastUpdate` 未作为 finalize 前置信号（靠 type2 兜底） | §3.2 | 行为正确但多等 ~0.6s（suggestion 帧后才来 type2）；可用 isLastUpdate 提前收流 |
-| G9 | searchQueries 已在 SemanticEvents 提取（events.go:22）✓ 但 contentType=="Code"/"ToolCall" 分支在本协议中**从未出现**，属死代码（无害） | §2.3 | — |
+| G1 | **`conversationTransferToken` の読み取り階層誤り**：`client.go:766` が `update` 引数から読んでいるが、12/12 ターンすべて **`type=2` `item`** にのみ存在 | §2.1 表：引数レベルは 0 回 | `Result.ConversationTransferToken` が常に空。このトークン（base64 `{"type":"FullConversation","conversationId":…}`）は会話移行／継続に利用される見込み |
+| G2 | **`suggestedResponses` の読み取り階層誤り**：`client.go:772/:888` が引数レベルと item レベルを探しているが、11/11 フレームすべて **bot メッセージのフィールド** `msg.suggestedResponses` に格納 | §4.3 | 提案質問が一切取得できない（独立 `Suggestion` メッセージ経路も `classifyUpdateMessages` でフィルタされ `suggestions` に入らない） |
+| G3 | **メッセージレベル `references` 未解析**：`client.go:812` は引数レベルのみ解析（全体で実引用 10 件のみ）。**933 件の引用はすべて `msg.references`** | §4.1 | Web 検索ターンの citations がほぼ全欠損。DeepLeo メッセージ処理分岐に `m["references"]` のマージ（キー単位で重複排除蓄積）を追加する必要あり |
+| G4 | `ReferencesListComplete` マーカーフレーム未消費 | §4.1 | citations 確定／早期 finalize シグナルとして使えるが、未対応の悪影響は小 |
+| G5 | `type=2` `item` の `defaultChatName`（会話タイトル＝初回質問）、`firstNewMessageIndex`、`telemetry.startTime`、`result.serviceVersion` 未収集 | §2.4 サンプル | `defaultChatName` は OpenAI API の会話タイトル／命名にそのまま活用可能 |
+| G6 | `messageIdsToDelete` 未処理 | §4.2 | UI 層のクリーンアップ専用のため API 用途では無害 |
+| G7 | `cursor` フィールド未読（追記決め打ち） | §3.1 | 現状 12/12 が `p=-1` で前提成立。将来 `p>=0`（途中書換）が出た場合に静かに壊れるため防御ログ追加を推奨 |
+| G8 | `isLastUpdate` を finalize 前置シグナルに使っていない（`type=2` 待ち） | §3.2 | 動作は正しいが suggestion フレーム後の `type=2` まで約 0.6 秒余計に待機。`isLastUpdate` で早期ストリーム終了可能 |
+| G9 | `searchQueries` は `SemanticEvents` で抽出済み（`events.go:22`）✓ だが `contentType=="Code"/"ToolCall"` 分岐は本プロトコルで**一度も出現しない**デッドコード（無害） | §2.3 | — |
 
-**修复优先级：G1/G2/G3 为 P1**（功能性数据丢失），G5 P2，其余 P3。
+**修正優先度：G1 / G2 / G3 が P1**（機能的データ欠損）、G5 が P2、残りは P3。
 
 ---
 
-## 7. 附录：完整回合逐帧回放（har1#364，脱敏）
+## 7. 付録：完全 1 ターンのフレーム単位リプレイ（`har1#364`、匿名化済み）
 
 ```
 +   0.12s send ping
 +   2.95s send type4 chat(invocationId=0, optionsSets×33, allowedMessageTypes×30)
-+   3.26s recv update MSG Progress/EarlyProgress len=5 '正在处理…'
-+   3.31s recv update THROTTLE msgs=1/600                    ← 计数器帧
-+   3.86s recv update CURSOR(p=-1) + MSG DeepLeo len=2 '你好' cards[1]
-+   3.89s recv update DELTA '！'
-+   3.90s recv update MSG DeepLeo len=4 '你好！很' spoken[3]
-+   3.95s recv update DELTA '兴见到你。'
-+   3.95s recv update MSG DeepLeo len=13 '…有什么'
-+   3.96s recv update DELTA '可以帮你的吗？'
-+   3.97s recv update MSG DeepLeo len=22 '…🙂' spoken[11]
-+   4.11s recv update isLAST MSG len=22 + scores(BotOffense 4.7e-13, dea_violation 5.6e-09)
++   3.26s recv update MSG Progress/EarlyProgress len=5 '処理中…'
++   3.31s recv update THROTTLE msgs=1/600                    ← カウンタフレーム
++   3.86s recv update CURSOR(p=-1) + MSG DeepLeo len=2 'こん' cards[1]
++   3.89s recv update DELTA 'にちは！'
++   3.90s recv update MSG DeepLeo len=6 'こんにちは！お' spoken[3]
++   3.95s recv update DELTA '会いできて嬉しいです。'
++   3.95s recv update MSG DeepLeo len=18 '…何かお手伝い'
++   3.96s recv update DELTA 'できることはありますか？'
++   3.97s recv update MSG DeepLeo len=30 '…🙂' spoken[11]
++   4.11s recv update isLAST MSG len=30 + scores(BotOffense 4.7e-13, dea_violation 5.6e-09)
 +   4.11s recv update PATCH replace /<mid>/spokenText ← ""
-+   5.26s recv update MSG DeepLeo len=22 + suggestedResponses[3]   ← 建议挂载
++   5.26s recv update MSG DeepLeo len=30 + suggestedResponses[3]   ← サジェスト付与
 +   5.27s recv update MSG ReferencesListComplete
 +   5.90s recv TYPE2 item{conversationId, conversationExpiryTime(+6h), conversationTransferToken,
-                          defaultChatName='你好', firstNewMessageIndex=1, messages[user+bot],
+                          defaultChatName='こんにちは', firstNewMessageIndex=1, messages[user+bot],
                           requestId, result{Success,message=<全文>,serviceVersion}, telemetry,
-                          throttling{600計数 + metering15项}, turnState:'Completed'}
-+   5.90s recv TYPE3 {"invocationId":"0"}                    ← 空壳，流终止符
+                          throttling{600カウンタ + metering15項目}, turnState:'Completed'}
++   5.90s recv TYPE3 {"invocationId":"0"}                    ← 空殻、ストリーム終端子
 ```
 
-## 8. 附录：方法说明
+## 8. 付録：解析手法の補足
 
-- 解析：`_webSocketMessages[].data` 按 `\x1e` 切分为 SignalR record，逐条 json 解析；Chathub 会话以 URL 含 `/m365Copilot/Chathub/` 识别。
-- 单调性验证：对每个 (session, messageId) 追踪 DeepLeo text 长度序列，13 会话 0 次回退。
-- 双通道重叠验证：任一 delta 子串必出现在其后继 snapshot 中（replay 抽验 3 会话 ✓）。
-- 中间产物 frames.jsonl 位于临时目录，未入库；本文数字均可由 har1-har6 复现。
+- 解析：`_webSocketMessages[].data` を `\x1e` で SignalR レコードへ分割して JSON パース。ChatHub セッションは URL に `/m365Copilot/Chathub/` を含むことで判別。
+- 単調性検証：各 `(session, messageId)` ごとに DeepLeo `text` 長の推移を追跡し、13 セッションで縮小 0 回を確認。
+- 2 チャネル重複検証：任意の delta 部分文字列が後続のいずれかの snapshot に必ず含まれることを 3 セッションのリプレイ抽検で確認 ✓。
+- 中間成果物 `frames.jsonl` は一時ディレクトリに保存（リポジトリ未登録）。本ドキュメントの全数値は `har1`〜`har6` から再現可能。
 
 ---
 
-## 落地清单
+## 実装チェックリスト
 
-> 本报告对 client.go 流解析的修复项汇总（G1-G9），详细依据见上文 §6。
+> 本レポートの `client.go` ストリーム解析向け修正項目まとめ（G1〜G9）。詳細は §6 参照。
 
-- [ ] **P1 G1** conversationTransferToken 从 type:2 item 层读取（update 参数级 12/12 回合为空）
-- [ ] **P1 G2** suggestedResponses 从 bot 消息字段 `msg.suggestedResponses` 读取（11/11 帧挂在消息上）
-- [ ] **P1 G3** 解析 DeepLeo 消息级 msg.references 并按 key 去重累积（933 条真实引用都在这里，参数级仅 10 条）
-- [ ] **P3 G4** ReferencesListComplete 标记帧用作 citations 收口/提前 finalize 信号
-- [ ] **P2 G5** 采集 type2 item 的 defaultChatName（可作会话标题）/firstNewMessageIndex/telemetry.startTime/result.serviceVersion
-- [ ] **P3 G6** messageIdsToDelete 处理（仅 UI 清理语义，API 场景无损）
-- [ ] **P3 G7** cursor.p 非 -1 时加防御日志（当前"恒为文末追加"假设 12/12 成立）
-- [ ] **P3 G8** isLastUpdate:true 作为 finalize 前置信号提前收流（省 ~0.6s）
-- [x] 已验证无需改动：emitSnapshot 前缀对账 / finalizeText 三分支 / writeAtCursor 追加 / patches→spokenText / Metrics 回传 / images.go 泛型 URL 抓取
+- [ ] **P1 G1** `conversationTransferToken` を `type=2` `item` 層から読み取る（`update` 引数レベルは 12/12 ターンで空）
+- [ ] **P1 G2** `suggestedResponses` を bot メッセージフィールド `msg.suggestedResponses` から読み取る（11/11 フレームでメッセージ側に格納）
+- [ ] **P1 G3** DeepLeo メッセージレベルの `msg.references` を解析しキー単位で重複排除蓄積（933 件の実引用がここ、引数レベルは 10 件のみ）
+- [ ] **P3 G4** `ReferencesListComplete` マーカーフレームを citations 確定／早期 finalize シグナルとして活用
+- [ ] **P2 G5** `type=2` `item` の `defaultChatName`（会話タイトルに転用可）／`firstNewMessageIndex`／`telemetry.startTime`／`result.serviceVersion` を収集
+- [ ] **P3 G6** `messageIdsToDelete` 処理（UI クリーンアップ専用のため API 用途では無害）
+- [ ] **P3 G7** `cursor.p != -1` 時の防御ログ追加（現状「常に末尾追記」の前提は 12/12 で成立）
+- [ ] **P3 G8** `isLastUpdate:true` を finalize 前置シグナルにして早期ストリーム終了（約 0.6 秒短縮）
+- [x] 変更不要を確認済み：`emitSnapshot` 前方一致突合／`finalizeText` 3 分岐／`writeAtCursor` 追記／`patches`→`spokenText`／`Metrics` 返信／`images.go` 汎用 URL 抽出
