@@ -2239,12 +2239,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[context-budget] id=%s truncated original=%d budget=%d truncated_msgs=%d", requestID, len(body.Messages), budget, len(truncatedMsgs))
 		body.Messages = truncatedMsgs
 	}
-	// Preserve role boundaries when adapting OpenAI messages to ChatHub's
-	// single message.text field. This keeps system/developer instructions,
-	// history, and the current user turn distinguishable.
 	var prompt string
 	prompt, body.Attachments = flattenPromptMessages(body.Messages, body.Attachments)
 	log.Printf("[req-trace] id=%s stage=prompt_flattened prompt_len=%d attachments=%d", requestID, len(prompt), len(body.Attachments))
+	if cfgBudget.LogLevel == "debug" {
+		log.Printf("[req-trace] id=%s stage=conversation_log prompt=%q", requestID, formatPromptMessagesForLog(body.Messages))
+	}
 	fmt.Printf("[multimodal-entry] messages=%d attachments=%d prompt_len=%d\n", len(body.Messages), len(body.Attachments), len(prompt))
 	prompt = strings.TrimSpace(prompt)
 	if responseFormat != nil {
